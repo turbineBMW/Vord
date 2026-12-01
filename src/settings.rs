@@ -25,8 +25,12 @@ pub struct Settings {
     /// Serve the vault's SSH keys on an agent socket.
     pub ssh_agent: bool,
     /// When the agent asks before a key is used: 0 every time, 1 once per
-    /// key until the vault locks, 2 never.
+    /// key until the vault locks, 2 never, 3 once per key (remembered across
+    /// locks and restarts).
     pub ssh_agent_ask: u32,
+    /// The account id (`Account::id`) whose SSH keys the agent serves, or
+    /// `None` to follow whichever account is active in the window.
+    pub ssh_agent_account: Option<String>,
     /// Show an icon in the tray.
     pub tray: bool,
     /// With the tray icon, closing the window keeps Vord running.
@@ -43,6 +47,9 @@ pub struct Settings {
     /// The SSH agent asks through `$SSH_ASKPASS` (the PIN or master password
     /// to unlock, Allow or Deny for a key) rather than in Vord's window.
     pub ssh_agent_askpass: bool,
+    /// Last `$SSH_ASKPASS` path seen while askpass was enabled, so XDG
+    /// autostart launches (which don't read shell profiles) can still find it.
+    pub ssh_agent_askpass_program: Option<String>,
 }
 
 impl Default for Settings {
@@ -58,6 +65,7 @@ impl Default for Settings {
             generator: crate::generator::Options::default(),
             ssh_agent: false,
             ssh_agent_ask: 0,
+            ssh_agent_account: None,
             tray: false,
             close_to_tray: true,
             transparent_sidebar: false,
@@ -65,6 +73,7 @@ impl Default for Settings {
             run_in_background: false,
             start_at_login: false,
             ssh_agent_askpass: false,
+            ssh_agent_askpass_program: None,
         }
     }
 }
@@ -184,5 +193,7 @@ mod tests {
         assert!(settings.follow_omarchy_theme);
         assert_eq!(settings.lock_after_minutes, 15);
         assert_eq!(settings.clear_clipboard_seconds, 30);
+        assert_eq!(settings.ssh_agent_account, None);
+        assert_eq!(settings.ssh_agent_askpass_program, None);
     }
 }

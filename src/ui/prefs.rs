@@ -270,8 +270,9 @@ fn tray_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGrou
     group
 }
 
-/// The SSH agent: on or off, where it listens, when it asks.
+/// The SSH agent: on or off, where it listens, which account it serves, when it asks.
 fn agent_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
+    use super::agent::{ASK_EVERY_TIME, ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED};
     let path = crate::agent::socket_path();
     let group = adw::PreferencesGroup::builder()
         .title("SSH Agent")
@@ -319,35 +320,134 @@ fn agent_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGro
         .sync_create()
         .build();
     group.add(&socket);
+
+    let remembered_row = adw::ActionRow::builder().title("Remembered keys").build();
+    let forget_button = gtk::Button::builder()
+        .label("Forget")
+        .valign(gtk::Align::Center)
+        .build();
+    remembered_row.add_suffix(&forget_button);
+    on.bind_property("active", &remembered_row, "sensitive")
+        .sync_create()
+        .build();
+    let refresh_remembered: Rc<dyn Fn()> = {
+        let weak = Rc::downgrade(ui);
+        let row = remembered_row.clone();
+        let button = forget_button.clone();
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let count = super::agent::target_account(&ui)
+                .map(|a| crate::store::load_ssh_allowed(&a).len())
+                .unwrap_or(0);
+            let show = settings::get().ssh_agent_ask == ASK_ONCE_REMEMBERED || count > 0;
+            row.set_visible(show);
+            row.set_subtitle(&match count {
+                0 => "No keys remembered yet".into(),
+                1 => "1 key allowed without asking".into(),
+                n => format!("{n} keys allowed without asking"),
+            });
+            button.set_sensitive(count > 0);
+        })
+    };
+    {
+        let weak = Rc::downgrade(ui);
+        let refresh = refresh_remembered.clone();
+        forget_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if let Some(account) = super::agent::target_account(&ui) {
+                    crate::store::clear_ssh_allowed(&account);
+                    refresh();
+                    ui.toast("Forgot remembered SSH keys");
+                }
+            }
+        });
+    }
+
+    let accounts = crate::store::accounts();
+    if accounts.len() > 1 || current.ssh_agent_account.is_some() {
+        let mut labels = vec!["Active account".to_string()];
+        let mut ids: Vec<Option<String>> = vec![None];
+        for account in &accounts {
+            let host = url::Url::parse(&account.server)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| account.server.clone());
+            labels.push(format!("{} on {host}", account.email));
+            ids.push(Some(account.id()));
+        }
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let model = gtk::StringList::new(&label_refs);
+        let account_row = adw::ComboRow::builder()
+            .title("Account")
+            .subtitle("A chosen account stays unlocked for SSH when you switch accounts in Vord")
+            .model(&model)
+            .build();
+        let selected = ids
+            .iter()
+            .position(|id| *id == current.ssh_agent_account)
+            .unwrap_or(0);
+        account_row.set_selected(selected as u32);
+        let weak = Rc::downgrade(ui);
+        let refresh = refresh_remembered.clone();
+        account_row.connect_selected_notify(move |row| {
+            if let Some(id) = ids.get(row.selected() as usize) {
+                settings::update(|s| s.ssh_agent_account = id.clone());
+                if let Some(ui) = weak.upgrade() {
+                    super::agent::account_changed(&ui);
+                }
+                refresh();
+            }
+        });
+        on.bind_property("active", &account_row, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&account_row);
+    }
+
+    let refresh = refresh_remembered.clone();
     let ask = choice_row(
         "Ask before using a key",
         "Vord shows which program wants it",
-        &[(0, "Every time"), (1, "Once until locked"), (2, "Never")],
+        &[
+            (ASK_EVERY_TIME, "Every time"),
+            (ASK_ONCE_UNTIL_LOCKED, "Once until locked"),
+            (ASK_ONCE_REMEMBERED, "Once (remembered)"),
+            (ASK_NEVER, "Never"),
+        ],
         current.ssh_agent_ask,
-        |value| settings::update(|s| s.ssh_agent_ask = value),
+        move |value| {
+            settings::update(|s| s.ssh_agent_ask = value);
+            refresh();
+        },
     );
     on.bind_property("active", &ask, "sensitive")
         .sync_create()
         .build();
     group.add(&ask);
-    let program = crate::askpass::program();
+    refresh_remembered();
+    group.add(&remembered_row);
+
+    let program = super::agent::resolved_askpass();
     let askpass = adw::SwitchRow::builder()
         .title("Ask in the password dialog")
         .subtitle(match &program {
             Some(program) => glib_escape(&format!(
-                "Unlock and allow keys through {} ($SSH_ASKPASS), without Vord's window",
+                "Unlock and allow keys through {}, without Vord's window",
                 program.file_name().map_or_else(
                     || program.display().to_string(),
                     |n| n.to_string_lossy().into_owned()
                 )
             )),
-            None => "Needs $SSH_ASKPASS, which this session doesn't set".into(),
+            None => "Needs $SSH_ASKPASS or omarchy-askpass".into(),
         })
         .active(current.ssh_agent_askpass)
         .build();
     askpass.connect_active_notify(|row| {
         let on = row.is_active();
         settings::update(|s| s.ssh_agent_askpass = on);
+        if on {
+            super::agent::remember_env_askpass();
+        }
     });
     if program.is_some() {
         on.bind_property("active", &askpass, "sensitive")
