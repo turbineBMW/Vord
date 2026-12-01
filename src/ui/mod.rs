@@ -107,24 +107,8 @@ pub struct Ui {
     live_sync_due: Cell<bool>,
     /// A sync was asked for while one was running.
     sync_again: Cell<bool>,
-    /// The SSH agent's stop switch, while it listens.
-    agent: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// The SSH keys it offers (public halves only).
-    agent_keys: RefCell<Vec<agent::AgentKey>>,
-    /// Items whose keys may sign without asking, until the vault locks.
-    agent_allowed: RefCell<std::collections::HashSet<String>>,
-    /// Requests to sign that wait for the vault to be unlocked.
-    agent_waiting: RefCell<Vec<agent::Waiting>>,
-    /// Requests for the key list that wait for the first unlock (until then
-    /// Vord doesn't know which keys the vault holds).
-    agent_listing: RefCell<Vec<agent::Listing>>,
-    /// The keys have been read from a vault since Vord started (or the
-    /// account was switched): `agent_keys` is the answer, even when empty.
-    agent_keys_known: Cell<bool>,
-    /// An askpass dialog is asking to unlock for the agent.
-    agent_asking: Cell<bool>,
-    /// After that dialog was cancelled, don't ask again before this.
-    agent_quiet_until: Cell<Option<std::time::Instant>>,
+    /// The SSH agent's socket, keys, unlocked private keys and pending requests.
+    agent: agent::State,
     /// Other accounts' PIN seals, kept in memory while another account is
     /// in use, so switching back still opens with the PIN.
     pin_stash: RefCell<std::collections::HashMap<String, String>>,
@@ -193,14 +177,7 @@ pub fn build(app: &adw::Application, show: bool) -> Rc<Ui> {
         live_retry: RefCell::new(None),
         live_sync_due: Cell::new(false),
         sync_again: Cell::new(false),
-        agent: RefCell::new(None),
-        agent_keys: RefCell::new(Vec::new()),
-        agent_allowed: RefCell::new(Default::default()),
-        agent_waiting: RefCell::new(Vec::new()),
-        agent_listing: RefCell::new(Vec::new()),
-        agent_keys_known: Cell::new(false),
-        agent_asking: Cell::new(false),
-        agent_quiet_until: Cell::new(None),
+        agent: agent::State::default(),
         tray: RefCell::new(None),
         pin_stash: RefCell::new(Default::default()),
         secrets_raw: RefCell::new(None),
@@ -235,7 +212,7 @@ pub fn build(app: &adw::Application, show: bool) -> Rc<Ui> {
         let weak = Rc::downgrade(&ui);
         crate::screenlock::watch(move || {
             if let Some(ui) = weak.upgrade() {
-                if settings::get().lock_with_screen && ui.is_unlocked() {
+                if settings::get().lock_with_screen && ui.any_unlocked() {
                     log::info!("the session locked; locking the vault");
                     ui.lock();
                 }
@@ -343,6 +320,15 @@ impl Ui {
         self.session.borrow().is_some()
     }
 
+    /// Whether the window's vault or a pinned SSH agent session is unlocked.
+    pub fn any_unlocked(&self) -> bool {
+        self.is_unlocked() || agent::is_unlocked(self)
+    }
+
+    pub fn sync_unlocked_flag(&self) {
+        UNLOCKED.with(|u| u.set(self.any_unlocked()));
+    }
+
     pub fn server(&self) -> Option<String> {
         self.account.borrow().as_ref().map(|a| a.server.clone())
     }
@@ -424,6 +410,7 @@ impl Ui {
         self.unlock.set_pin_available(false);
         self.unlock.show_account(&account);
         self.account.replace(Some(account));
+        agent::account_changed(self);
         self.refresh_accounts();
         self.opened(keys, vault);
     }
@@ -474,7 +461,6 @@ impl Ui {
     fn use_account(self: &Rc<Self>, account: Account) {
         account.set_active();
         self.stash_pin();
-        agent::forget(self);
         let sealed = self
             .pin_stash
             .borrow_mut()
@@ -487,6 +473,7 @@ impl Ui {
         self.unlock.show_account(&account);
         self.login.set_adding(false);
         self.account.replace(Some(account));
+        agent::account_changed(self);
         self.refresh_accounts();
         self.show_page("unlock");
     }
@@ -498,8 +485,9 @@ impl Ui {
         let Some(account) = store::accounts().into_iter().find(|a| a.id() == id) else {
             return;
         };
-        // One account is unlocked at a time.
-        self.lock();
+        // One account is shown unlocked in the window at a time; a pinned
+        // SSH agent keeps its own keys unlocked across window switches.
+        self.lock_ui();
         self.cancel_two_factor();
         let email = account.email.clone();
         self.use_account(account);
@@ -513,7 +501,7 @@ impl Ui {
                 store::MAX_ACCOUNTS
             ));
         }
-        self.lock();
+        self.lock_ui();
         self.cancel_two_factor();
         let server = self
             .account
@@ -738,30 +726,52 @@ impl Ui {
         });
     }
 
+    /// The PIN seal for `account`, whether it is the active account or stashed.
+    pub fn pin_seal_for(&self, account: &Account) -> Option<String> {
+        if self.account.borrow().as_ref().map(Account::id) == Some(account.id()) {
+            self.pin_sealed.borrow().clone()
+        } else {
+            self.pin_stash
+                .borrow()
+                .get(&account.id())
+                .cloned()
+                .or_else(|| store::load_pin(account).sealed)
+        }
+    }
+
+    /// Stop the PIN opening `account` until the master password is used.
+    /// PIN unlock stays on.
+    pub fn drop_pin_seal_for(&self, account: &Account) {
+        if self.account.borrow().as_ref().map(Account::id) == Some(account.id()) {
+            self.pin_sealed.replace(None);
+            self.unlock.set_pin_available(false);
+        } else {
+            self.pin_stash.borrow_mut().remove(&account.id());
+        }
+        let mut state = store::load_pin(account);
+        if state.sealed.take().is_some() {
+            store::save_pin(account, &state);
+        }
+    }
+
     /// Stop the PIN opening the vault until the master password is used.
     /// PIN unlock stays on.
     fn drop_pin_seal(&self) {
-        self.pin_sealed.replace(None);
-        if let Some(account) = self.account.borrow().as_ref() {
-            let mut state = store::load_pin(account);
-            if state.sealed.take().is_some() {
-                store::save_pin(account, &state);
-            }
+        if let Some(account) = self.account.borrow().clone() {
+            self.drop_pin_seal_for(&account);
+        } else {
+            self.pin_sealed.replace(None);
+            self.unlock.set_pin_available(false);
         }
-        self.unlock.set_pin_available(false);
     }
 
-    /// After the master password: let the PIN open the vault again, when
+    /// After the master password: let the PIN open `account` again, when
     /// PIN unlock is on.
-    fn rearm_pin(self: &Rc<Self>, user_key: SymmetricKey) {
-        let Some(account) = self.account.borrow().clone() else {
-            return;
-        };
+    pub fn rearm_pin_for(self: &Rc<Self>, account: Account, user_key: SymmetricKey) {
         let Some(encrypted_pin) = store::load_pin(&account).pin else {
             return;
         };
         let ui = self.clone();
-        let epoch = self.epoch.get();
         glib::spawn_future_local(async move {
             let sealing = account.clone();
             let sealed = gio::spawn_blocking(move || {
@@ -770,22 +780,32 @@ impl Ui {
             .await
             .unwrap_or_else(|_| Err(session::Error::Other("Sealing crashed.".into())));
             match sealed {
-                // A PIN turned off meanwhile stays off; another account's
-                // seal isn't this one's.
-                Ok(sealed) if store::load_pin(&account).pin.is_some() => {
+                // A PIN turned off meanwhile stays off; an account logged out
+                // of meanwhile stays gone.
+                Ok(sealed) if account.exists() && store::load_pin(&account).pin.is_some() => {
                     let mut state = store::load_pin(&account);
                     if state.keep {
                         state.sealed = Some(sealed.clone());
                         store::save_pin(&account, &state);
                     }
-                    if ui.epoch.get() == epoch {
+                    if ui.account.borrow().as_ref().map(Account::id) == Some(account.id()) {
                         ui.pin_sealed.replace(Some(sealed));
+                    } else {
+                        ui.pin_stash.borrow_mut().insert(account.id(), sealed);
                     }
                 }
                 Ok(_) => {}
                 Err(error) => log::warn!("could not turn PIN unlock back on: {error}"),
             }
         });
+    }
+
+    /// After the master password: let the PIN open the vault again, when
+    /// PIN unlock is on.
+    fn rearm_pin(self: &Rc<Self>, user_key: SymmetricKey) {
+        if let Some(account) = self.account.borrow().clone() {
+            self.rearm_pin_for(account, user_key);
+        }
     }
 
     /// Turn PIN unlock on with `pin`, kept across restarts if `keep`.
@@ -868,7 +888,7 @@ impl Ui {
             keys,
             generated: Vec::new(),
         }));
-        UNLOCKED.with(|u| u.set(true));
+        self.sync_unlocked_flag();
         self.vault.show_vault(self, vault, !have_cache);
         self.show_page("vault");
         self.sync();
@@ -971,14 +991,28 @@ impl Ui {
         });
     }
 
+    /// Lock both the window's vault and any unlocked SSH agent session.
     pub fn lock(self: &Rc<Self>) {
+        if !self.any_unlocked() {
+            return;
+        }
+        agent::locked(self);
+        self.lock_ui();
+        if let Some(timer) = self.lock_timer.take() {
+            timer.remove();
+        }
+        self.sync_unlocked_flag();
+        self.update_tray();
+    }
+
+    /// Lock only the window's vault, leaving a pinned SSH agent session intact.
+    fn lock_ui(self: &Rc<Self>) {
         if !self.is_unlocked() {
             return;
         }
         self.epoch.set(self.epoch.get() + 1);
         self.stop_live();
         self.sync_again.set(false);
-        agent::locked(self);
         self.vault.clear();
         if let Some(dialog) = self.generator.take() {
             dialog.force_close();
@@ -990,17 +1024,16 @@ impl Ui {
         }
         self.session.replace(None);
         self.secrets_raw.replace(None);
-        UNLOCKED.with(|u| u.set(false));
         self.reprompt_passed.replace(None);
         crate::clipboard::clear_now(&self.window);
-        for timer in [&self.lock_timer, &self.sync_timer] {
-            if let Some(timer) = timer.take() {
-                timer.remove();
-            }
+        if let Some(timer) = self.sync_timer.take() {
+            timer.remove();
         }
         self.unlock
             .set_pin_available(self.pin_sealed.borrow().is_some());
         self.show_page("unlock");
+        self.sync_unlocked_flag();
+        self.arm_lock_timer();
         self.update_tray();
     }
 
@@ -1026,12 +1059,12 @@ impl Ui {
 
     /// Log out of the account in use; another kept account takes over.
     fn logout(self: &Rc<Self>) {
-        self.lock();
+        self.lock_ui();
         let Some(account) = self.account.take() else {
             return;
         };
         store::forget(&account);
-        agent::forget(self);
+        agent::account_logged_out(self, &account);
         self.pin_sealed.replace(None);
         self.pin_stash.borrow_mut().remove(&account.id());
         self.pin_attempts.set(0);
@@ -1042,6 +1075,7 @@ impl Ui {
                 self.toast(&format!("Logged out of {}", account.email));
             }
             None => {
+                agent::forget(self);
                 self.login.prefill(&account.server, &account.email);
                 self.login.set_adding(false);
                 self.refresh_accounts();
@@ -2368,7 +2402,7 @@ impl Ui {
                 }
             });
         });
-        tray.unlocked = self.is_unlocked();
+        tray.unlocked = self.any_unlocked();
         match tray.spawn() {
             Ok(handle) => {
                 self.tray.replace(Some(handle));
@@ -2392,7 +2426,7 @@ impl Ui {
     }
 
     fn update_tray(&self) {
-        let unlocked = self.is_unlocked();
+        let unlocked = self.any_unlocked();
         if let Some(handle) = self.tray.borrow().as_ref() {
             handle.update(|tray| tray.unlocked = unlocked);
         }
@@ -2428,14 +2462,14 @@ impl Ui {
     /// Start the countdown to locking while the window isn't in front
     /// (including an unlock while it's hidden, through the agent's askpass);
     /// stop it while it is.
-    fn arm_lock_timer(self: &Rc<Self>) {
+    pub fn arm_lock_timer(self: &Rc<Self>) {
         let ui = self;
         {
             if let Some(timer) = ui.lock_timer.take() {
                 timer.remove();
             }
             let minutes = settings::get().lock_after_minutes;
-            if ui.window.is_active() || minutes == 0 || !ui.is_unlocked() {
+            if ui.window.is_active() || minutes == 0 || !ui.any_unlocked() {
                 return;
             }
             let weak = Rc::downgrade(ui);

@@ -69,13 +69,16 @@ Omarchy theme live.
 - An SSH agent for the vault's SSH keys (Ed25519, RSA, ECDSA), off until
   you turn it on in Preferences: point `SSH_AUTH_SOCK` at its socket and
   `ssh` and `git` use them. Vord asks before a key signs (every time, once
-  until locking, or never) and says which program asked; a request while
-  locked brings Vord up to be unlocked. Before the first unlock Vord
-  doesn't know the keys (nothing decrypted is kept on disk), so asking for
-  the list waits for that unlock too.
+  until locking, once remembered across locks, or never) and says which
+  program asked; a request while locked unlocks the vault first. With more
+  than one account, you can pin a specific account for the SSH agent so it
+  stays unlocked for SSH even when you switch accounts in Vord's window.
+  Before the first unlock Vord doesn't know the keys (nothing decrypted is
+  kept on disk), so asking for the list waits for that unlock too.
 - With "Ask in the password dialog", the agent unlocks (PIN, or the master
-  password) and asks Allow or Deny through `$SSH_ASKPASS`, the program
-  OpenSSH itself uses: on Omarchy, the shell's fullscreen password dialog,
+  password), asks Allow or Deny, and handles master-password re-prompt
+  through `$SSH_ASKPASS` (or `omarchy-askpass`, even when started at login
+  outside a shell): on Omarchy, the shell's fullscreen password dialog,
   with a reason such as "ssh, from git wants to sign with the SSH key
   “GitHub”". Vord's window stays hidden. Cancelling refuses, and Vord
   doesn't ask again for 30 seconds.

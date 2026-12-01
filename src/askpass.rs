@@ -15,11 +15,61 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
 
-/// The session's askpass program, if it names one.
-pub fn program() -> Option<PathBuf> {
-    let program = PathBuf::from(std::env::var_os("SSH_ASKPASS").filter(|p| !p.is_empty())?);
+/// The session's askpass program from `$SSH_ASKPASS`, if set and usable.
+pub fn env_program() -> Option<PathBuf> {
+    let raw = std::env::var_os("SSH_ASKPASS").filter(|p| !p.is_empty())?;
+    usable_path(PathBuf::from(raw))
+}
+
+/// The askpass program to run: `$SSH_ASKPASS`, then a remembered path from
+/// an earlier session (for XDG autostart, where shell profiles aren't read),
+/// then `omarchy-askpass` on `PATH` or in Omarchy's plugin directory.
+pub fn program(saved: Option<&str>) -> Option<PathBuf> {
+    if let Some(program) = env_program() {
+        return Some(program);
+    }
+    if let Some(program) = saved
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(usable_path)
+    {
+        return Some(program);
+    }
+    omarchy_askpass()
+}
+
+fn usable_path(path: PathBuf) -> Option<PathBuf> {
     // A bare name is looked up on PATH when it runs; a path must exist.
-    (!program.is_absolute() || program.is_file()).then_some(program)
+    (!path.is_absolute() || path.is_file()).then_some(path)
+}
+
+fn omarchy_askpass() -> Option<PathBuf> {
+    if let Some(found) = find_in_path("omarchy-askpass") {
+        return Some(found);
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    omarchy_plugin_askpass(&config.join("omarchy").join("plugins"))
+}
+
+fn omarchy_plugin_askpass(plugins_dir: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(plugins_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("bin").join("omarchy-askpass"))
+        .filter(|path| path.is_file())
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Ask for something to type (a PIN, a password). `None` when cancelled or
@@ -102,5 +152,23 @@ mod tests {
         assert!(secret(&program, "PIN", "").is_none());
         assert!(!confirm(&program, "Use SSH key?", ""));
         assert!(secret(&dir.path().join("missing"), "PIN", "").is_none());
+    }
+
+    #[test]
+    fn finds_omarchy_plugin_and_saved_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_bin = dir.path().join("turbinebmw.askpass").join("bin");
+        std::fs::create_dir_all(&plugin_bin).unwrap();
+        let askpass = plugin_bin.join("omarchy-askpass");
+        std::fs::write(&askpass, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(omarchy_plugin_askpass(dir.path()), Some(askpass.clone()));
+
+        let missing = dir.path().join("does-not-exist");
+        assert!(usable_path(missing).is_none());
+        assert_eq!(usable_path(askpass.clone()), Some(askpass));
+        assert_eq!(
+            usable_path(PathBuf::from("omarchy-askpass")),
+            Some(PathBuf::from("omarchy-askpass"))
+        );
     }
 }

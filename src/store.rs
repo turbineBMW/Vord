@@ -21,7 +21,7 @@
 
 use crate::crypto::Kdf;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -378,6 +378,47 @@ pub fn save_pin(account: &Account, state: &PinState) {
     }
 }
 
+/// Item ids of SSH keys the user allowed permanently for this account.
+/// Only cipher UUIDs (already plaintext in `vault.json`), never decrypted names or keys.
+pub fn load_ssh_allowed(account: &Account) -> BTreeSet<String> {
+    fs::read(account.dir().join("ssh_allowed.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ssh_allowed(account: &Account, allowed: &BTreeSet<String>) {
+    if !account.exists() {
+        return;
+    }
+    let path = account.dir().join("ssh_allowed.json");
+    let result = if allowed.is_empty() {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    } else {
+        write_private(
+            &path,
+            &serde_json::to_vec_pretty(allowed).expect("serialisable"),
+        )
+    };
+    if let Err(error) = result {
+        log::error!("could not save {}: {error}", path.display());
+    }
+}
+
+pub fn allow_ssh_key(account: &Account, item_id: &str) {
+    let mut allowed = load_ssh_allowed(account);
+    if allowed.insert(item_id.to_string()) {
+        save_ssh_allowed(account, &allowed);
+    }
+}
+
+pub fn clear_ssh_allowed(account: &Account) {
+    save_ssh_allowed(account, &BTreeSet::new());
+}
+
 /// Log out of an account: forget it, its cached vault and its PIN.
 /// Other accounts, settings, the icon cache and the device (see the module
 /// notes) stay.
@@ -430,10 +471,29 @@ mod tests {
         assert_eq!(Account::load().unwrap().id(), new.id());
         assert!(load_vault(&old).unwrap().get("mine").is_none());
 
+        // Remembered SSH key approvals: 0600, per account, gone on logout.
+        allow_ssh_key(&new, "key-b");
+        allow_ssh_key(&new, "key-a");
+        allow_ssh_key(&new, "key-a");
+        assert_eq!(
+            load_ssh_allowed(&new),
+            BTreeSet::from(["key-a".to_string(), "key-b".to_string()])
+        );
+        assert!(load_ssh_allowed(&old).is_empty());
+        let mode = fs::metadata(new.dir().join("ssh_allowed.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        clear_ssh_allowed(&new);
+        assert!(!new.dir().join("ssh_allowed.json").exists());
+        allow_ssh_key(&new, "key-c");
+
         // Logged out of: gone, and a late save doesn't bring it back.
         forget(&new);
         new.save();
         update_vault(&new, |_| {});
+        allow_ssh_key(&new, "key-after-logout");
         save_pin(
             &new,
             &PinState {
