@@ -84,7 +84,8 @@ Omarchy theme live.
   doesn't ask again for 30 seconds. While locked, one dialog does both:
   the PIN or password unlocks and allows the request it names.
 - Approvals for a while: when Vord asks every time, a dialog that supports
-  it (Omarchy's askpass plugin) offers to let that program go on using that
+  it ([omarchy-askpass](https://github.com/turbineBMW/omarchy-askpass), the
+  one to use on Omarchy) offers to let that program go on using that
   key or login for 5 minutes, 15 minutes, an hour, or until locked. Other
   programs and keys still ask, as do items with master-password re-prompt
   and requests forwarded from a remote host.
