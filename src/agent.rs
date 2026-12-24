@@ -17,8 +17,7 @@ use ssh_key::PrivateKey;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,20 +77,40 @@ pub fn public_blob(openssh: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// Listen until `stop` is set. Returns once the socket is bound; accepting
-/// happens on a thread of its own. `ask` is called from connection threads.
-pub fn serve(
-    stop: Arc<AtomicBool>,
-    ask: impl Fn(Request) + Send + Sync + 'static,
-) -> std::io::Result<PathBuf> {
-    serve_at(socket_path(), stop, ask)
+/// The listening agent. Dropping it stops listening at once; connections
+/// already open run on until they close.
+pub struct Server {
+    path: PathBuf,
+    /// Never written to: closing it wakes the accept thread.
+    _stop: UnixStream,
+}
+
+impl Server {
+    /// The socket's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Here, not on the accept thread, which could otherwise remove the
+        // socket of an agent started right after this one.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Listen until the [`Server`] is dropped. Returns once the socket is bound;
+/// accepting happens on a thread of its own, asleep until someone connects.
+/// `ask` is called from connection threads.
+pub fn serve(ask: impl Fn(Request) + Send + Sync + 'static) -> std::io::Result<Server> {
+    serve_at(socket_path(), ask)
 }
 
 fn serve_at(
     path: PathBuf,
-    stop: Arc<AtomicBool>,
     ask: impl Fn(Request) + Send + Sync + 'static,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<Server> {
     let dir = path.parent().expect("a directory");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -105,13 +124,14 @@ fn serve_at(
     }
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // The client may be gone again between the wake-up and the accept.
     listener.set_nonblocking(true)?;
+    let (stop, stopped) = UnixStream::pair()?;
     let ask = Arc::new(ask);
-    let bound = path.clone();
     std::thread::Builder::new()
         .name("vord-ssh-agent".into())
         .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while wait_for_client(&listener, &stopped) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let ask = ask.clone();
@@ -123,18 +143,38 @@ fn serve_at(
                                 }
                             });
                     }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     Err(error) => {
                         log::warn!("ssh agent: {error}");
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
             }
-            let _ = std::fs::remove_file(&bound);
         })?;
-    Ok(path)
+    Ok(Server { path, _stop: stop })
+}
+
+/// Sleep until a client connects (true) or the other end of `stopped`
+/// closes (false).
+fn wait_for_client(listener: &UnixListener, stopped: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fds = [stopped.as_raw_fd(), listener.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: `fds` is an array of the length given, and both
+        // descriptors stay open for the call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } >= 0 {
+            return fds[0].revents == 0;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            log::warn!("ssh agent: {error}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 /// Who's on the other end: its process name, and its parent's
@@ -450,8 +490,7 @@ mod tests {
                 })
                 .collect();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stop: Arc<AtomicBool> = Default::default();
-        let socket = serve_at(dir.path().join("agent").join("s.sock"), stop.clone(), {
+        let server = serve_at(dir.path().join("agent").join("s.sock"), {
             let asked = asked.clone();
             move |request| match request {
                 Request::List { reply, .. } => {
@@ -473,7 +512,7 @@ mod tests {
         let run = |program: &str, args: &[&str], input: Option<&[u8]>| {
             let mut child = std::process::Command::new(program)
                 .args(args)
-                .env("SSH_AUTH_SOCK", &socket)
+                .env("SSH_AUTH_SOCK", server.path())
                 .current_dir(dir.path())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -532,7 +571,52 @@ mod tests {
             .unwrap()
             .iter()
             .all(|p| p.starts_with("ssh-keygen")));
-        stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Dropping the server ends its thread at once, and an agent started
+    /// right after it on the same path keeps its socket and answers.
+    #[test]
+    fn stops_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent").join("s.sock");
+        // `ask` lives on the accept thread, so its sender closes with it.
+        let start = || {
+            let (alive, ended) = mpsc::channel::<()>();
+            let alive = std::sync::Mutex::new(alive);
+            let server = serve_at(path.clone(), move |request| {
+                let _held = &alive;
+                if let Request::List { reply, .. } = request {
+                    let _ = reply.send(Vec::new());
+                }
+            })
+            .unwrap();
+            (server, ended)
+        };
+        let gone = |ended: mpsc::Receiver<()>| {
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        };
+
+        let (first, first_ended) = start();
+        drop(first);
+        let (second, second_ended) = start();
+        gone(first_ended);
+
+        for _ in 0..2 {
+            let mut client = UnixStream::connect(second.path()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write_message(&mut client, &[REQUEST_IDENTITIES]).unwrap();
+            let list = read_message(&mut client).unwrap().unwrap();
+            assert_eq!(list, [IDENTITIES_ANSWER, 0, 0, 0, 0]);
+        }
+
+        drop(second);
+        gone(second_ended);
+        assert!(!path.exists());
     }
 
     #[test]

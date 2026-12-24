@@ -31,8 +31,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -79,8 +78,8 @@ pub struct Waiting {
 /// All SSH-agent state kept on the GTK thread.
 #[derive(Default)]
 pub struct State {
-    /// The SSH agent's stop switch, while it listens.
-    stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// The SSH agent, while it listens; dropping it stops it.
+    server: RefCell<Option<agent::Server>>,
     /// Which account `keys` and `unlocked` belong to.
     account_id: RefCell<Option<String>>,
     /// The SSH keys it offers (public halves only).
@@ -161,11 +160,10 @@ pub fn is_unlocked(ui: &Ui) -> bool {
 /// Start listening, if the user turned the agent on.
 pub fn start(ui: &Rc<Ui>) {
     remember_env_askpass();
-    if !settings::get().ssh_agent || ui.agent.stop.borrow().is_some() {
+    if !settings::get().ssh_agent || ui.agent.server.borrow().is_some() {
         return;
     }
-    let stop: Arc<AtomicBool> = Default::default();
-    let started = agent::serve(stop.clone(), |request| {
+    let started = agent::serve(|request| {
         glib::idle_add_once(move || {
             if let Some(ui) = super::THE_UI.with(|w| w.borrow().upgrade()) {
                 on_request(&ui, request);
@@ -173,9 +171,9 @@ pub fn start(ui: &Rc<Ui>) {
         });
     });
     match started {
-        Ok(path) => {
-            log::info!("ssh agent: listening on {}", path.display());
-            ui.agent.stop.replace(Some(stop));
+        Ok(server) => {
+            log::info!("ssh agent: listening on {}", server.path().display());
+            ui.agent.server.replace(Some(server));
         }
         Err(error) => {
             log::warn!("ssh agent: could not start: {error}");
@@ -185,9 +183,7 @@ pub fn start(ui: &Rc<Ui>) {
 }
 
 pub fn stop(ui: &Ui) {
-    if let Some(stop) = ui.agent.stop.take() {
-        stop.store(true, Ordering::Relaxed);
-    }
+    drop(ui.agent.server.take());
     ui.agent.waiting.borrow_mut().clear();
     ui.agent.listing.borrow_mut().clear();
 }
