@@ -50,7 +50,7 @@ src/askpass.rs   $SSH_ASKPASS (OpenSSH protocol, plus Omarchy's ASKPASS_REASON),
                  agent's unlock, Allow/Deny and master-password re-prompt when
                  ssh_agent_askpass is on. ASKPASS_ACTION / ASKPASS_KEEP(_LABEL) and the
                  `keep=` line that comes back are ours; the dialog's end is the
-                 turbinebmw.askpass Omarchy plugin (outside this repo)
+                 turbinebmw.askpass Omarchy plugin (~/Projects/omarchy-askpass)
 src/autostart.rs Start at login: ~/.config/autostart/<app id>.desktop running
                  `vord --hidden` (the window is built, not shown; run_in_background
                  makes closing it hide it, tray or not)
