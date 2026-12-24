@@ -90,6 +90,8 @@ src/icons.rs     /icons/<host>/icon.png from the user's own server, cached in ~/
 src/screenlock.rs logind Lock + PrepareForSleep; Omarchy's shell lock is invisible to
                  logind, so `omarchy-hyprland-session-locked` is polled while unlocked and
                  unfocused
+src/power.rs     whether the power profile is power-saver (power-profiles-daemon, live);
+                 sidebar.rs draws the sidebars opaque while it is
 src/settings.rs  ~/.config/vord/settings.json
 src/ui/mod.rs    Ui: stack (login | two-factor | unlock | vault), state, actions, auto-lock,
                  re-prompt

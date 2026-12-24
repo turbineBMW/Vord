@@ -245,6 +245,10 @@ backgrounds fade, never the text. The setting is Vord's own, so it works without
 Omarchy and no theme changes it. (Themes used to set `--vord-sidebar-opacity`;
 the first launch with this setting carries that value over.)
 
+While the system's power profile is **power-saver** (power-profiles-daemon), both
+are drawn opaque, as if the setting were off, and turn see-through again when the
+profile changes. The setting itself isn't touched.
+
 ## Licence
 
 GPL-3.0-or-later.

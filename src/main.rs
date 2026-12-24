@@ -13,6 +13,7 @@ mod icons;
 mod live;
 mod matching;
 mod omarchy;
+mod power;
 mod screenlock;
 mod secrets;
 mod send;
@@ -91,6 +92,8 @@ fn run_app(hidden: bool) {
                 theme.add_search_path(dev_icons);
             }
         }
+        // Opaque sidebars while the system saves power (see `sidebar`).
+        power::watch(sidebar::set_power_saver);
         let quit = gtk::gio::SimpleAction::new("quit", None);
         let weak = app.downgrade();
         quit.connect_activate(move |_, _| {
