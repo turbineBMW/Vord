@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Vord</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header id="bar" hidden>
+      <input id="search" type="search" placeholder="Search logins" aria-label="Search logins" autocomplete="off" spellcheck="false" />
+      <button id="lock" title="Lock Vord" aria-label="Lock Vord">
+        <svg viewBox="0 0 16 16"><path d="M8 1a3.5 3.5 0 0 0-3.5 3.5V7H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 15h8a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 12 7h-.5V4.500A3.500 3.500 0 0 0 8 1Zm0 1.700c1 0 1.800.8 1.800 1.800V7H6.200V4.500C6.200 3.500 7 2.700 8 2.700Z" /></svg>
+      </button>
+    </header>
+    <main id="main"></main>
+    <footer id="foot" hidden>
+      <button id="generate">New password</button>
+      <button id="show">Open Vord</button>
+    </footer>
+    <p id="note" role="status" hidden></p>
+    <script src="popup.js"></script>
+  </body>
+</html>

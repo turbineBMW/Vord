@@ -10,6 +10,11 @@ rm -f "$PREFIX/bin/vord" \
   "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$APP_ID.desktop" \
   "$PREFIX/share/icons/hicolor/scalable/apps/$APP_ID.svg" \
   "$PREFIX/share/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg"
+rm -rf "$PREFIX/share/vord-browser"
+for browser in chromium google-chrome google-chrome-beta google-chrome-unstable \
+  BraveSoftware/Brave-Browser microsoft-edge vivaldi; do
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/$browser/NativeMessagingHosts/io.github.turbinebmw.vord.json"
+done
 for size in 16 24 32 48 64 128 256 512; do
   rm -f "$PREFIX/share/icons/hicolor/${size}x${size}/apps/$APP_ID.png"
 done

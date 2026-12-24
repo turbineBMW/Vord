@@ -57,6 +57,12 @@ for size in 16 24 32 48 64 128 256 512; do
 done
 install -Dm644 "data/icons/hicolor/scalable/apps/$APP_ID.svg" "$SHARE/icons/hicolor/scalable/apps/$APP_ID.svg"
 install -Dm644 "data/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg" "$SHARE/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg"
+# The browser extension, to load unpacked. Not in share/vord: that's the
+# accounts' directory.
+rm -rf "$SHARE/vord-browser"
+install -d "$SHARE/vord-browser/icons"
+install -m644 extension/*.json extension/*.js extension/*.html extension/*.css "$SHARE/vord-browser/"
+install -m644 extension/icons/*.png "$SHARE/vord-browser/icons/"
 gtk-update-icon-cache -q -t -f "$SHARE/icons/hicolor" 2>/dev/null || true
 update-desktop-database -q "$SHARE/applications" 2>/dev/null || true
 echo "Installed to $PREFIX. Run: $BIN/vord"

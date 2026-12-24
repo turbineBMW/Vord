@@ -501,7 +501,7 @@ impl Client {
     pub fn sync(&self, access_token: &str) -> Result<Value, ApiError> {
         let response = self
             .http
-            .get(self.url("/api/sync?excludeDomains=true"))
+            .get(self.url("/api/sync?excludeDomains=false"))
             .bearer_auth(access_token)
             .send()
             .map_err(network)?;

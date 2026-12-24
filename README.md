@@ -82,6 +82,14 @@ Omarchy theme live.
   with a reason such as "ssh, from git wants to sign with the SSH key
   “GitHub”". Vord's window stays hidden. Cancelling refuses, and Vord
   doesn't ask again for 30 seconds.
+- A browser extension for Chromium and its relatives, off until you turn it
+  on in Preferences: it fills this site's login (Ctrl+Shift+L, or from its
+  button), copies usernames, passwords and codes, searches, makes new
+  passwords, and offers to save a login you typed or changed. It has no
+  lock of its own. Vord's PIN, idle time, screen lock and Ctrl+L are the
+  browser's too, and one unlock serves both. Filling, copying, searching
+  or saving from the browser starts the idle time again. As for SSH, you
+  can pin the account it uses. See [Browser extension](#browser-extension).
 - Unlocking with a PIN, as Bitwarden's apps do: after the master password
   once per start, or across restarts if you choose. Five wrong PINs and
   the master password is needed again.
@@ -118,8 +126,19 @@ Until then:
 - SSO and Key Connector accounts can't log in.
 
 Not on the list yet: forwarded email aliases (SimpleLogin, addy.io and the
-like) in the username generator, auto-type, and unlocking browser extensions
-with Vord.
+like) in the username generator, auto-type, and, in the browser extension,
+passkeys, cards and identities.
+
+## Browser extension
+
+1. In Vord, Preferences → Browser Extension, turn on "Answer the browser
+   extension", and copy the extension folder shown there.
+2. In `chrome://extensions`, turn off any other password manager (Bitwarden's
+   uses the same shortcuts), turn on Developer mode, press "Load unpacked"
+   and choose that folder.
+
+Shortcuts are set in `chrome://extensions/shortcuts`. After updating Vord,
+restart the browser or press the extension's reload button.
 
 ## Keyboard
 
@@ -181,6 +200,14 @@ Vord follows the Bitwarden client protocol and does all decryption locally:
   refuses other users' processes. A private key is decrypted for one
   signature at a time. The keys' public halves and names stay in memory
   after locking, so `ssh` can still offer one; logging out forgets them.
+- The browser extension keeps no vault, key or session. The browser runs
+  `vord` as its native messaging host, which passes messages to a socket in
+  `$XDG_RUNTIME_DIR/vord`; Vord hands over one login at a time, only when you
+  pick it. Vord decides whether a login belongs to a page (Bitwarden's match
+  rules), checks every embedded frame too, and won't fill one saved for https
+  into an http page. Web pages can't ask for anything. A program running as
+  you could pose as the browser while Vord is unlocked, as with any password
+  manager's extension; items with master-password re-prompt still ask.
 - Keys are zeroed when the vault locks, and every widget that showed
   decrypted text is destroyed, including an editor with unsaved changes.
 

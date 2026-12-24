@@ -153,6 +153,7 @@ pub fn show(ui: &Rc<Ui>) {
     }
     page.add(&background_group(ui, &current));
     page.add(&tray_group(ui, &current));
+    page.add(&browser_group(ui, &current));
     page.add(&agent_group(ui, &current));
 
     if let Some(account) = ui.account.borrow().as_ref() {
@@ -199,7 +200,7 @@ pub fn show(ui: &Rc<Ui>) {
 fn background_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Background")
-        .description("Keeps the SSH agent there when no window is open. Open Vord from the app launcher to show it again.")
+        .description("Keeps the SSH agent and the browser extension there when no window is open. Open Vord from the app launcher to show it again.")
         .build();
     let run = adw::SwitchRow::builder()
         .title("Run in background")
@@ -267,6 +268,135 @@ fn tray_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGrou
         .sync_create()
         .build();
     group.add(&close);
+    group
+}
+
+/// Which account the agent or the browser serves: the active one, or one
+/// that's pinned. `None` with a single account, when there's no choice.
+fn account_row(
+    pinned: Option<&String>,
+    subtitle: &str,
+    save: impl Fn(Option<String>) + 'static,
+) -> Option<adw::ComboRow> {
+    let accounts = crate::store::accounts();
+    if accounts.len() < 2 && pinned.is_none() {
+        return None;
+    }
+    let mut labels = vec!["Active account".to_string()];
+    let mut ids: Vec<Option<String>> = vec![None];
+    for account in &accounts {
+        let host = url::Url::parse(&account.server)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| account.server.clone());
+        labels.push(format!("{} on {host}", account.email));
+        ids.push(Some(account.id()));
+    }
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let row = adw::ComboRow::builder()
+        .title("Account")
+        .subtitle(subtitle)
+        .model(&gtk::StringList::new(&labels))
+        .build();
+    let selected = ids.iter().position(|id| id.as_ref() == pinned).unwrap_or(0);
+    row.set_selected(selected as u32);
+    row.connect_selected_notify(move |row| {
+        if let Some(id) = ids.get(row.selected() as usize) {
+            save(id.clone());
+        }
+    });
+    Some(row)
+}
+
+/// The browser extension: on or off, whose logins, how it unlocks, and
+/// where the extension is to load it.
+fn browser_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Browser Extension")
+        .description("Fills and saves logins in Chromium. It locks and unlocks with Vord: the PIN, the idle time and the lock screen all count for both.")
+        .build();
+    let on = adw::SwitchRow::builder()
+        .title("Answer the browser extension")
+        .active(current.browser)
+        .build();
+    let connected = super::browser::connected(ui);
+    on.set_subtitle(&if connected.is_empty() {
+        "No browser is connected".to_string()
+    } else {
+        glib_escape(&format!("Connected: {}", connected.join(", ")))
+    });
+    let weak = Rc::downgrade(ui);
+    on.connect_active_notify(move |row| {
+        let on = row.is_active();
+        settings::update(|s| s.browser = on);
+        if let Some(ui) = weak.upgrade() {
+            if on {
+                super::browser::start(&ui);
+            } else {
+                super::browser::stop(&ui);
+            }
+        }
+    });
+    group.add(&on);
+
+    let weak = Rc::downgrade(ui);
+    let account = account_row(
+        current.browser_account.as_ref(),
+        "A chosen account stays unlocked for the browser when you switch accounts in Vord",
+        move |id| {
+            settings::update(|s| s.browser_account = id);
+            if let Some(ui) = weak.upgrade() {
+                super::browser::account_changed(&ui);
+            }
+        },
+    );
+    if let Some(row) = account {
+        on.bind_property("active", &row, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&row);
+    }
+
+    if super::agent::resolved_askpass().is_some() {
+        let askpass = adw::SwitchRow::builder()
+            .title("Unlock in the password dialog")
+            .subtitle("Rather than in Vord's window")
+            .active(current.browser_askpass)
+            .build();
+        askpass.connect_active_notify(|row| {
+            let on = row.is_active();
+            settings::update(|s| s.browser_askpass = on);
+        });
+        on.bind_property("active", &askpass, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&askpass);
+    }
+
+    if let Some(dir) = crate::browser::extension_dir() {
+        let dir = dir.display().to_string();
+        let folder = adw::ActionRow::builder()
+            .title("Extension folder")
+            .subtitle(glib_escape(&dir))
+            .subtitle_selectable(true)
+            .tooltip_text("In chrome://extensions, turn on Developer mode, then Load unpacked")
+            .css_classes(["property", "monospace-value"])
+            .build();
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let weak = Rc::downgrade(ui);
+        copy.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.copy("Folder", &dir, false);
+            }
+        });
+        folder.add_suffix(&copy);
+        group.add(&folder);
+    }
     group
 }
 
@@ -363,45 +493,24 @@ fn agent_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGro
         });
     }
 
-    let accounts = crate::store::accounts();
-    if accounts.len() > 1 || current.ssh_agent_account.is_some() {
-        let mut labels = vec!["Active account".to_string()];
-        let mut ids: Vec<Option<String>> = vec![None];
-        for account in &accounts {
-            let host = url::Url::parse(&account.server)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| account.server.clone());
-            labels.push(format!("{} on {host}", account.email));
-            ids.push(Some(account.id()));
-        }
-        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&label_refs);
-        let account_row = adw::ComboRow::builder()
-            .title("Account")
-            .subtitle("A chosen account stays unlocked for SSH when you switch accounts in Vord")
-            .model(&model)
-            .build();
-        let selected = ids
-            .iter()
-            .position(|id| *id == current.ssh_agent_account)
-            .unwrap_or(0);
-        account_row.set_selected(selected as u32);
-        let weak = Rc::downgrade(ui);
-        let refresh = refresh_remembered.clone();
-        account_row.connect_selected_notify(move |row| {
-            if let Some(id) = ids.get(row.selected() as usize) {
-                settings::update(|s| s.ssh_agent_account = id.clone());
-                if let Some(ui) = weak.upgrade() {
-                    super::agent::account_changed(&ui);
-                }
-                refresh();
+    let weak = Rc::downgrade(ui);
+    let refresh = refresh_remembered.clone();
+    let account = account_row(
+        current.ssh_agent_account.as_ref(),
+        "A chosen account stays unlocked for SSH when you switch accounts in Vord",
+        move |id| {
+            settings::update(|s| s.ssh_agent_account = id);
+            if let Some(ui) = weak.upgrade() {
+                super::agent::account_changed(&ui);
             }
-        });
-        on.bind_property("active", &account_row, "sensitive")
+            refresh();
+        },
+    );
+    if let Some(row) = account {
+        on.bind_property("active", &row, "sensitive")
             .sync_create()
             .build();
-        group.add(&account_row);
+        group.add(&row);
     }
 
     let refresh = refresh_remembered.clone();

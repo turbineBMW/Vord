@@ -12,6 +12,7 @@
 //! the vault was locked again is dropped (see [`Ui::epoch`]).
 
 mod agent;
+mod browser;
 mod detail;
 mod editor;
 mod export;
@@ -109,6 +110,8 @@ pub struct Ui {
     sync_again: Cell<bool>,
     /// The SSH agent's socket, keys, unlocked private keys and pending requests.
     agent: agent::State,
+    /// The browser extension's connections and the logins it may ask for.
+    browser: browser::State,
     /// Other accounts' PIN seals, kept in memory while another account is
     /// in use, so switching back still opens with the PIN.
     pin_stash: RefCell<std::collections::HashMap<String, String>>,
@@ -178,6 +181,7 @@ pub fn build(app: &adw::Application, show: bool) -> Rc<Ui> {
         live_sync_due: Cell::new(false),
         sync_again: Cell::new(false),
         agent: agent::State::default(),
+        browser: browser::State::default(),
         tray: RefCell::new(None),
         pin_stash: RefCell::new(Default::default()),
         secrets_raw: RefCell::new(None),
@@ -192,6 +196,7 @@ pub fn build(app: &adw::Application, show: bool) -> Rc<Ui> {
     ui.add_actions(app);
     ui.watch_focus();
     agent::start(&ui);
+    browser::start(&ui);
     ui.start_tray();
     // With the tray icon, or running in the background, closing the window
     // hides it; the vault locks as it would in the background.
@@ -320,9 +325,10 @@ impl Ui {
         self.session.borrow().is_some()
     }
 
-    /// Whether the window's vault or a pinned SSH agent session is unlocked.
+    /// Whether the window's vault, or one the SSH agent or the browser is
+    /// pinned to, is unlocked.
     pub fn any_unlocked(&self) -> bool {
-        self.is_unlocked() || agent::is_unlocked(self)
+        self.is_unlocked() || agent::is_unlocked(self) || browser::is_unlocked(self)
     }
 
     pub fn sync_unlocked_flag(&self) {
@@ -411,6 +417,7 @@ impl Ui {
         self.unlock.show_account(&account);
         self.account.replace(Some(account));
         agent::account_changed(self);
+        browser::account_changed(self);
         self.refresh_accounts();
         self.opened(keys, vault);
     }
@@ -474,6 +481,7 @@ impl Ui {
         self.login.set_adding(false);
         self.account.replace(Some(account));
         agent::account_changed(self);
+        browser::account_changed(self);
         self.refresh_accounts();
         self.show_page("unlock");
     }
@@ -991,12 +999,13 @@ impl Ui {
         });
     }
 
-    /// Lock both the window's vault and any unlocked SSH agent session.
+    /// Lock the window's vault, and what the SSH agent and the browser hold.
     pub fn lock(self: &Rc<Self>) {
         if !self.any_unlocked() {
             return;
         }
         agent::locked(self);
+        browser::locked(self);
         self.lock_ui();
         if let Some(timer) = self.lock_timer.take() {
             timer.remove();
@@ -1005,7 +1014,8 @@ impl Ui {
         self.update_tray();
     }
 
-    /// Lock only the window's vault, leaving a pinned SSH agent session intact.
+    /// Lock only the window's vault, leaving accounts the SSH agent or the
+    /// browser is pinned to as they are.
     fn lock_ui(self: &Rc<Self>) {
         if !self.is_unlocked() {
             return;
@@ -1065,6 +1075,7 @@ impl Ui {
         };
         store::forget(&account);
         agent::account_logged_out(self, &account);
+        browser::account_logged_out(self, &account);
         self.pin_sealed.replace(None);
         self.pin_stash.borrow_mut().remove(&account.id());
         self.pin_attempts.set(0);
@@ -1076,6 +1087,7 @@ impl Ui {
             }
             None => {
                 agent::forget(self);
+                browser::forget(self);
                 self.login.prefill(&account.server, &account.email);
                 self.login.set_adding(false);
                 self.refresh_accounts();
@@ -2654,6 +2666,7 @@ fn empty_vault() -> Vault {
         sends: Vec::new(),
         raw_sends: Default::default(),
         sm_orgs: Vec::new(),
+        equivalent_domains: Vec::new(),
     }
 }
 

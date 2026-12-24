@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 pub type Secret = Zeroizing<String>;
 
 /// The keys that open a vault: the user key, and each organisation's key.
+#[derive(Clone)]
 pub struct Keys {
     pub user: SymmetricKey,
     pub orgs: HashMap<String, SymmetricKey>,
@@ -176,6 +177,9 @@ impl Kind {
 #[derive(Clone, Debug, Default)]
 pub struct Uri {
     pub uri: String,
+    /// Bitwarden's number for how it matches a page; `None` is the default
+    /// (see [`crate::matching`]).
+    pub rule: Option<u64>,
 }
 
 impl Uri {
@@ -397,6 +401,9 @@ pub struct Vault {
     /// The organizations with Secrets Manager on for this account; their
     /// secrets come separately (see [`crate::secrets`]).
     pub sm_orgs: Vec<crate::secrets::SmOrg>,
+    /// Groups of domains the account treats as one site (its own, and
+    /// Bitwarden's: google.com and youtube.com).
+    pub equivalent_domains: Vec<Vec<String>>,
 }
 
 fn array(value: Option<&Value>) -> &[Value] {
@@ -408,6 +415,27 @@ fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+fn equivalent_domains(sync: &Value) -> Vec<Vec<String>> {
+    let names = |group: &Value| {
+        array(Some(group))
+            .iter()
+            .filter_map(|d| d.as_str().map(str::to_lowercase))
+            .collect()
+    };
+    let own = array(sync.pointer("/domains/equivalentDomains"));
+    let global = array(sync.pointer("/domains/globalEquivalentDomains"));
+    own.iter()
+        .map(names)
+        .chain(
+            global
+                .iter()
+                .filter(|g| g.get("excluded").and_then(Value::as_bool) != Some(true))
+                .filter_map(|g| g.get("domains"))
+                .map(names),
+        )
+        .collect()
 }
 
 /// Decrypts one item's strings, remembering whether any failed.
@@ -526,6 +554,7 @@ impl Vault {
             sends,
             raw_sends,
             sm_orgs: crate::secrets::organizations(sync),
+            equivalent_domains: equivalent_domains(sync),
         }
     }
 
@@ -577,8 +606,12 @@ fn open_item(cipher: &Value, keys: &Keys) -> Option<Item> {
             totp: open.secret(l, "totp"),
             uris: array(l.get("uris"))
                 .iter()
-                .filter_map(|u| open.text(u, "uri"))
-                .map(|uri| Uri { uri })
+                .filter_map(|u| {
+                    Some(Uri {
+                        uri: open.text(u, "uri")?,
+                        rule: u.get("match").and_then(Value::as_u64),
+                    })
+                })
                 .collect(),
             password_revision: str_at(l, "passwordRevisionDate").map(str::to_string),
             passkeys: array(l.get("fido2Credentials")).len(),
@@ -791,7 +824,13 @@ mod tests {
 
     #[test]
     fn uri_hosts() {
-        let host = |u: &str| Uri { uri: u.into() }.host();
+        let host = |u: &str| {
+            Uri {
+                uri: u.into(),
+                rule: None,
+            }
+            .host()
+        };
         assert_eq!(
             host("https://accounts.google.com/x").as_deref(),
             Some("accounts.google.com")
@@ -801,7 +840,8 @@ mod tests {
         assert_eq!(host("not a url"), None);
         assert_eq!(
             Uri {
-                uri: "example.org/login".into()
+                uri: "example.org/login".into(),
+                rule: None,
             }
             .launch_url()
             .as_deref(),

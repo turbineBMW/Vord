@@ -9,12 +9,16 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 thread_local! {
     /// What Vord last put on the clipboard, to recognise it later.
     static OURS: RefCell<Option<gdk::ContentProvider>> = const { RefCell::new(None) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// The `wl-copy` holding what [`copy_unfocused`] copied last.
+    static WL_COPY: RefCell<Option<Child>> = const { RefCell::new(None) };
 }
 
 fn provider(text: &str, secret: bool) -> gdk::ContentProvider {
@@ -68,7 +72,63 @@ pub fn clear(clipboard: &gdk::Clipboard) {
     }
 }
 
+/// Copy a secret while another program has the focus. Wayland gives the
+/// clipboard only to the focused window, so `wl-copy` holds it: it serves the
+/// text until something else is copied or it's stopped, and stopping it
+/// empties the clipboard. False when it couldn't.
+pub async fn copy_unfocused(text: zeroize::Zeroizing<String>, clear_after: u32) -> bool {
+    let copying = gtk::gio::spawn_blocking(move || -> std::io::Result<Child> {
+        let mut child = Command::new("wl-copy")
+            .args(["--foreground", "--sensitive", "--type", "text/plain"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Dropped once written: wl-copy reads to the end first.
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(text.as_bytes())?;
+        // One too old to mark the text as a secret exits at once.
+        std::thread::sleep(Duration::from_millis(80));
+        match child.try_wait()? {
+            Some(status) => Err(std::io::Error::other(format!("wl-copy: {status}"))),
+            None => Ok(child),
+        }
+    })
+    .await;
+    let child = match copying {
+        Ok(Ok(child)) => child,
+        Ok(Err(error)) => {
+            log::warn!("could not copy: {error}");
+            return false;
+        }
+        Err(_) => return false,
+    };
+    stop_wl_copy();
+    let pid = child.id();
+    WL_COPY.with(|c| c.replace(Some(child)));
+    if clear_after > 0 {
+        glib::timeout_add_local_once(Duration::from_secs(clear_after.into()), move || {
+            if WL_COPY.with(|c| c.borrow().as_ref().is_some_and(|c| c.id() == pid)) {
+                stop_wl_copy();
+            }
+        });
+    }
+    true
+}
+
+/// Stop the `wl-copy` we started, if any: on lock, and when Vord quits.
+pub fn stop_wl_copy() {
+    if let Some(mut child) = WL_COPY.with(|c| c.take()) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// On lock: forget any secret Vord copied.
 pub fn clear_now(widget: &impl IsA<gtk::Widget>) {
+    stop_wl_copy();
     clear(&widget.as_ref().clipboard());
 }
