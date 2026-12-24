@@ -88,7 +88,9 @@ Omarchy theme live.
   passwords, and offers to save a login you typed or changed. It has no
   lock of its own. Vord's PIN, idle time, screen lock and Ctrl+L are the
   browser's too, and one unlock serves both. Filling, copying, searching
-  or saving from the browser starts the idle time again. As for SSH, you
+  or saving from the browser starts the idle time again. Vord asks before
+  the browser gets a login: once per login until it locks, or every time,
+  once for good, or never. As for SSH, you
   can pin the account it uses. See [Browser extension](#browser-extension).
 - Unlocking with a PIN, as Bitwarden's apps do: after the master password
   once per start, or across restarts if you choose. Five wrong PINs and
@@ -206,8 +208,10 @@ Vord follows the Bitwarden client protocol and does all decryption locally:
   pick it. Vord decides whether a login belongs to a page (Bitwarden's match
   rules), checks every embedded frame too, and won't fill one saved for https
   into an http page. Web pages can't ask for anything. A program running as
-  you could pose as the browser while Vord is unlocked, as with any password
-  manager's extension; items with master-password re-prompt still ask.
+  you could pose as the browser while Vord is unlocked, so Vord asks before
+  handing over a password or code (unless you choose "Never"); names,
+  usernames and logins already allowed don't ask. Items with
+  master-password re-prompt ask for the master password instead.
 - Keys are zeroed when the vault locks, and every widget that showed
   decrypted text is destroyed, including an editor with unsaved changes.
 

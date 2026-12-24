@@ -38,7 +38,8 @@ src/browser.rs   the browser extension's bridge (`vord` started by the browser w
                  chrome-extension:// argument relays frames to browser.sock), Vord's end
                  of it, and the native messaging manifests; ui/browser.rs answers: its
                  account (pinned or active; agent::give shares one unlock between the
-                 agent and the browser), fill, copy, check, save
+                 agent and the browser), asking before a login leaves (browser_ask, as
+                 ssh_agent_ask; remembered in browser_allowed.json), fill, copy, check, save
 src/matching.rs  which logins belong to a page: Bitwarden's URI match rules
 extension/       the extension (MV3, no build step): background.js talks to Vord,
                  page.js finds and fills fields and shows the save bar, popup.*

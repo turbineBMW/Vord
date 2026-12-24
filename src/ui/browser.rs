@@ -8,10 +8,15 @@
 //! copying, searching or saving from the browser counts as using Vord and
 //! starts the idle timer again; looking at pages doesn't.
 //!
+//! Before a password or a code leaves, Vord asks (`settings.browser_ask`, as
+//! for SSH keys), so a program posing as the browser can't take the vault
+//! quietly while it's unlocked.
+//!
 //! As with the SSH agent, `settings.browser_account` can pin an account,
 //! which then stays unlocked for the browser whichever account the window
 //! shows. When both are pinned to the same one, one unlock serves both.
 
+use super::agent::{ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED};
 use super::Ui;
 use crate::browser::{self, Client, Event, Message, Reply};
 use crate::crypto::SymmetricKey;
@@ -20,16 +25,16 @@ use crate::matching::{self, Fit};
 use crate::session;
 use crate::settings;
 use crate::socket;
-use crate::store::{self, Account};
+use crate::store::{self, Account, Allowed};
 use crate::vault::{Item, Keys, Kind, Vault};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serde::Serialize;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a request to unlock waits for the user.
@@ -37,6 +42,9 @@ const WAIT: Duration = crate::agent::WAIT;
 /// After the master password for a protected item, it isn't asked again for
 /// this long: filling a login and copying its code are two requests.
 const REPROMPT: Duration = Duration::from_secs(60);
+/// With "Every time", an Allow covers the few requests of the one fill it was
+/// for: each frame of the page, and the code to copy.
+const SAME_FILL: Duration = Duration::from_secs(5);
 /// The most items a search answers with.
 const FOUND: usize = 50;
 
@@ -58,6 +66,13 @@ pub struct State {
     waiting: RefCell<Vec<(Instant, Reply)>>,
     /// The login last used on each site, to offer first. Forgotten on lock.
     last_used: RefCell<HashMap<String, String>>,
+    /// Logins the browser may have without asking, until the vault locks.
+    allowed: RefCell<HashSet<String>>,
+    /// The login allowed last, and when.
+    just_allowed: RefCell<Option<(String, Instant)>>,
+    /// A dialog is asking about a login. One at a time: a program after the
+    /// whole vault gets refusals, not a pile of dialogs.
+    asking: Cell<bool>,
     /// The protected item the master password was just given for.
     reprompt_passed: RefCell<Option<(String, Instant)>>,
     /// Syncs a pinned account the window doesn't show.
@@ -168,7 +183,7 @@ fn on_event(ui: &Rc<Ui>, event: Event) {
 
 /// The account the browser is served from: the pinned one if it's still
 /// kept, otherwise the one active in the window.
-fn target_account(ui: &Ui) -> Option<Account> {
+pub fn target_account(ui: &Ui) -> Option<Account> {
     if let Some(pinned) = settings::get().browser_account {
         if let Some(account) = store::accounts().into_iter().find(|a| a.id() == pinned) {
             return Some(account);
@@ -257,6 +272,8 @@ pub fn forget(ui: &Ui) {
     state.epoch.set(state.epoch.get() + 1);
     state.last_used.borrow_mut().clear();
     state.reprompt_passed.replace(None);
+    state.allowed.borrow_mut().clear();
+    state.just_allowed.replace(None);
     state.waiting.take();
     if let Some(timer) = state.timer.take() {
         timer.remove();
@@ -473,13 +490,14 @@ fn fill(ui: &Rc<Ui>, client: &Client, vault: &Vault, message: &Message, reply: R
         }
         Fit::Site | Fit::Host => {}
     }
+    let host = page.host_str().unwrap_or("this page").to_string();
     let why = format!(
-        "{} wants to fill the protected login “{}”",
+        "{} wants to fill the login “{}” on {host}",
         client.browser, item.name
     );
     let weak = Rc::downgrade(ui);
     let item = item.clone();
-    guarded(ui, &item.clone(), why, move || {
+    approved(ui, &item.clone(), why, reply, move |reply| {
         let Some(ui) = weak.upgrade() else { return };
         if let Some(site) = matching::site(&page) {
             let mut last = ui.browser.last_used.borrow_mut();
@@ -507,20 +525,30 @@ fn copy(ui: &Rc<Ui>, client: &Client, vault: &Vault, message: &Message, reply: R
     let Some(item) = find(vault, message) else {
         return reply.error("missing", "That login is no longer in the vault.");
     };
-    let login = item.login.as_ref();
-    let field = message.field.as_deref().unwrap_or("");
-    let text = match field {
-        "username" => login.and_then(|l| l.username.clone()),
-        "password" => login.and_then(|l| l.password.as_ref().map(|p| p.to_string())),
-        "totp" => code(item),
-        _ => None,
+    let field = message.field.clone().unwrap_or_default();
+    // A code is read when it's copied, not before the user answers.
+    let text = {
+        let (item, field) = (item.clone(), field.clone());
+        move || {
+            let login = item.login.as_ref()?;
+            match field.as_str() {
+                "username" => login.username.clone(),
+                "password" => login.password.as_ref().map(|p| p.to_string()),
+                "totp" => code(&item),
+                _ => None,
+            }
+            .filter(|t| !t.is_empty())
+            .map(zeroize::Zeroizing::new)
+        }
     };
-    let Some(text) = text.filter(|t| !t.is_empty()).map(zeroize::Zeroizing::new) else {
+    if text().is_none() {
         return reply.error("missing", "That login has nothing there to copy.");
-    };
+    }
     let weak = Rc::downgrade(ui);
-    let put = move || {
-        let Some(ui) = weak.upgrade() else { return };
+    let put = move |reply: Reply| {
+        let (Some(ui), Some(text)) = (weak.upgrade(), text()) else {
+            return;
+        };
         ui.arm_lock_timer();
         let epoch = ui.browser.epoch.get();
         glib::spawn_future_local(async move {
@@ -540,13 +568,96 @@ fn copy(ui: &Rc<Ui>, client: &Client, vault: &Vault, message: &Message, reply: R
         });
     };
     if field == "username" {
-        return put();
+        return put(reply);
     }
+    let what = if field == "totp" { "code" } else { "password" };
     let why = format!(
-        "{} wants to copy from the protected login “{}”",
+        "{} wants to copy the {what} of the login “{}”",
         client.browser, item.name
     );
-    guarded(ui, item, why, put);
+    approved(ui, item, why, reply, put);
+}
+
+/// Clears [`State::asking`] when the dialog is answered or closed.
+struct Asking(Weak<Ui>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if let Some(ui) = self.0.upgrade() {
+            ui.browser.asking.set(false);
+        }
+    }
+}
+
+/// Run `then` once the user (as the settings say) allows the browser to have
+/// a login. A protected one asks for the master password instead.
+fn approved(
+    ui: &Rc<Ui>,
+    item: &Item,
+    why: String,
+    reply: Reply,
+    then: impl FnOnce(Reply) + 'static,
+) {
+    let state = &ui.browser;
+    if item.reprompt {
+        return guarded(ui, item, why, move || then(reply));
+    }
+    let ask = settings::get().browser_ask;
+    let recent = |at: &Instant| at.elapsed() < SAME_FILL;
+    let allowed = match ask {
+        ASK_NEVER => true,
+        ASK_ONCE_UNTIL_LOCKED => state.allowed.borrow().contains(&item.id),
+        ASK_ONCE_REMEMBERED => {
+            target_account(ui).is_some_and(|a| Allowed::Browser.load(&a).contains(&item.id))
+        }
+        _ => {
+            matches!(&*state.just_allowed.borrow(), Some((id, at)) if *id == item.id && recent(at))
+        }
+    };
+    if allowed {
+        return then(reply);
+    }
+    if state.asking.replace(true) {
+        return reply.error("busy", "Vord is already asking about a login.");
+    }
+    let asking = Asking(Rc::downgrade(ui));
+    let suffix = match ask {
+        ASK_ONCE_UNTIL_LOCKED => " Vord won't ask again for this login until the vault locks.",
+        ASK_ONCE_REMEMBERED => " Vord will remember this login and won't ask again.",
+        _ => "",
+    };
+    let weak = Rc::downgrade(ui);
+    let id = item.id.clone();
+    let since = Instant::now();
+    let allow = Box::new(move || {
+        drop(asking);
+        // The extension has given up on an answer this late.
+        let Some(ui) = weak.upgrade().filter(|_| since.elapsed() < WAIT) else {
+            return;
+        };
+        let state = &ui.browser;
+        match ask {
+            ASK_ONCE_UNTIL_LOCKED => {
+                state.allowed.borrow_mut().insert(id);
+            }
+            ASK_ONCE_REMEMBERED => {
+                if let Some(account) = target_account(&ui) {
+                    Allowed::Browser.add(&account, &id);
+                }
+            }
+            _ => {
+                state.just_allowed.replace(Some((id, Instant::now())));
+            }
+        }
+        then(reply);
+    });
+    super::agent::confirm(
+        ui,
+        askpass(),
+        "Use login?",
+        format!("{why}.{suffix}"),
+        allow,
+    );
 }
 
 /// Run `then`, after the master password for an item that asks for it.

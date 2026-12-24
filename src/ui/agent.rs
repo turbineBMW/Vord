@@ -698,7 +698,7 @@ fn refuse_waiting(ui: &Ui) {
 fn approve(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Zeroizing<String>>) {
     let ask = settings::get().ssh_agent_ask;
     let remembered = ask == ASK_ONCE_REMEMBERED
-        && target_account(ui).is_some_and(|a| store::load_ssh_allowed(&a).contains(&key.item_id));
+        && target_account(ui).is_some_and(|a| store::Allowed::Ssh.load(&a).contains(&key.item_id));
     let allowed = ask == ASK_NEVER
         || (ask == ASK_ONCE_UNTIL_LOCKED && ui.agent.allowed.borrow().contains(&key.item_id))
         || remembered;
@@ -710,54 +710,58 @@ fn approve(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Zero
         ASK_ONCE_REMEMBERED => " Vord will remember this key and won't ask again.",
         _ => "",
     };
-    if let Some(program) = askpass() {
-        let reason = format!(
-            "{process} wants to sign with the SSH key “{}”.{suffix}",
-            key.name
-        );
-        let weak = Rc::downgrade(ui);
-        let epoch = ui.agent.epoch.get();
+    let reason = format!(
+        "{process} wants to sign with the SSH key “{}”.{suffix}",
+        key.name
+    );
+    let weak = Rc::downgrade(ui);
+    let allow = Box::new(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        record_approval(&ui, &key.item_id);
+        hand_over(&ui, key, process, reply);
+    });
+    confirm(ui, askpass(), "Use SSH key?", reason, allow);
+}
+
+/// Ask Allow or Deny, through `program` or in the window, then run `allow`.
+/// Denied, or locked meanwhile, it's dropped.
+pub(super) fn confirm(
+    ui: &Rc<Ui>,
+    program: Option<PathBuf>,
+    title: &'static str,
+    reason: String,
+    allow: Box<dyn FnOnce()>,
+) {
+    let weak = Rc::downgrade(ui);
+    // Every lock bumps it, whichever account is open.
+    let epoch = ui.agent.epoch.get();
+    let still_open = move || {
+        weak.upgrade()
+            .is_some_and(|ui| ui.agent.epoch.get() == epoch)
+    };
+    if let Some(program) = program {
         glib::spawn_future_local(async move {
-            let yes = gio::spawn_blocking(move || {
-                crate::askpass::confirm(&program, "Use SSH key?", &reason)
-            })
-            .await
-            .unwrap_or(false);
-            let Some(ui) = weak.upgrade().filter(|ui| ui.agent.epoch.get() == epoch) else {
-                return;
-            };
-            if !yes {
-                return;
+            let yes =
+                gio::spawn_blocking(move || crate::askpass::confirm(&program, title, &reason))
+                    .await
+                    .unwrap_or(false);
+            if yes && still_open() {
+                allow();
             }
-            record_approval(&ui, &key.item_id);
-            hand_over(&ui, key, process, reply);
         });
         return;
     }
-    let dialog = adw::AlertDialog::new(
-        Some("Use SSH Key?"),
-        Some(&format!(
-            "{process} wants to sign with “{}”.{suffix}",
-            key.name
-        )),
-    );
+    let dialog = adw::AlertDialog::new(Some(title), Some(&reason));
     dialog.add_responses(&[("deny", "_Deny"), ("allow", "_Allow")]);
     dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("allow"));
     dialog.set_close_response("deny");
-    let weak = Rc::downgrade(ui);
-    let epoch = ui.agent.epoch.get();
-    // The reply moves out once; a refusal or a lock just drops it.
-    let reply = RefCell::new(Some(reply));
-    dialog.connect_response(Some("allow"), move |_, _| {
-        let (Some(ui), Some(reply)) = (
-            weak.upgrade().filter(|ui| ui.agent.epoch.get() == epoch),
-            reply.take(),
-        ) else {
-            return;
-        };
-        record_approval(&ui, &key.item_id);
-        hand_over(&ui, key.clone(), process.clone(), reply);
+    // Taken by either answer, so a refusal drops it at once.
+    let allow = RefCell::new(Some(allow));
+    dialog.connect_response(None, move |_, response| {
+        if let Some(allow) = allow.take().filter(|_| response == "allow" && still_open()) {
+            allow();
+        }
     });
     ui.window.present();
     ui.present_dialog(&dialog);
@@ -770,7 +774,7 @@ fn record_approval(ui: &Ui, item_id: &str) {
         }
         ASK_ONCE_REMEMBERED => {
             if let Some(account) = target_account(ui) {
-                store::allow_ssh_key(&account, item_id);
+                store::Allowed::Ssh.add(&account, item_id);
             }
         }
         _ => {}

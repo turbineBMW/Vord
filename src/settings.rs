@@ -55,7 +55,10 @@ pub struct Settings {
     /// The account id whose logins the browser gets, or `None` to follow
     /// whichever account is active in the window.
     pub browser_account: Option<String>,
-    /// Unlock for the browser through the askpass program, when there is
+    /// When Vord asks before the browser gets a login: the values of
+    /// `ssh_agent_ask`, per login.
+    pub browser_ask: u32,
+    /// Unlock and ask for the browser through the askpass program, when there is
     /// one, rather than in Vord's window.
     pub browser_askpass: bool,
 }
@@ -84,6 +87,7 @@ impl Default for Settings {
             ssh_agent_askpass_program: None,
             browser: false,
             browser_account: None,
+            browser_ask: 1,
             browser_askpass: true,
         }
     }
