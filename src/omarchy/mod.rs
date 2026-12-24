@@ -66,6 +66,25 @@ pub fn legacy_sidebar_opacity() -> Option<f32> {
     crate::sidebar::opacity_in(&css)
 }
 
+/// The followed theme's colours, as the custom properties Vord's own CSS
+/// uses, for the extension's popup.
+pub fn colors() -> std::collections::BTreeMap<String, String> {
+    if !crate::settings::get().follow_omarchy_theme {
+        return Default::default();
+    }
+    palette::load(&glib::home_dir())
+        .map(|theme| properties(&theme.css))
+        .unwrap_or_default()
+}
+
+fn properties(css: &str) -> std::collections::BTreeMap<String, String> {
+    css.lines()
+        .filter_map(|line| line.trim().strip_suffix(';')?.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .filter(|(name, _)| name.starts_with("--"))
+        .collect()
+}
+
 pub fn set_follow(enabled: bool) {
     THEME.with(|cell| {
         if let Some(theme) = cell.borrow().as_ref() {

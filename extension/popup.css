@@ -1,0 +1,45 @@
+/* The names are Vord's own (libadwaita's); under Omarchy, Vord sends the
+   theme's values for them and popup.js sets them on the root. */
+:root {
+  color-scheme: light dark;
+  --window-bg-color: light-dark(#fafafb, #222226);
+  --window-fg-color: light-dark(#333338, #ffffff);
+  --card-bg-color: light-dark(#ffffff, #36363a);
+  --accent-bg-color: #3584e4;
+  --accent-fg-color: #ffffff;
+  --error-color: light-dark(#c30000, #ff938c);
+  --hover: color-mix(in srgb, var(--window-fg-color) 9%, transparent);
+  --dim: color-mix(in srgb, var(--window-fg-color) 65%, transparent);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; width: 340px; font: 14px/1.4 system-ui, sans-serif; color: var(--window-fg-color); background: var(--window-bg-color); }
+button, input { font: inherit; color: inherit; border: 0; border-radius: 8px; background: var(--hover); }
+button { padding: 6px 12px; cursor: pointer; }
+button:hover { background: color-mix(in srgb, var(--window-fg-color) 16%, transparent); }
+:focus-visible { outline: 2px solid var(--accent-bg-color); outline-offset: -1px; }
+svg { width: 16px; height: 16px; fill: currentColor; display: block; }
+header { display: flex; gap: 8px; padding: 10px 10px 6px; }
+#search { flex: 1; min-width: 0; padding: 7px 10px; }
+#lock { padding: 8px; }
+main { max-height: 380px; overflow-y: auto; padding: 0 6px; }
+.row { display: flex; align-items: center; gap: 2px; border-radius: 10px; }
+.row:hover, .row:focus-within { background: var(--hover); }
+.row button { background: none; }
+.pick { flex: 1; min-width: 0; display: flex; gap: 10px; align-items: center; padding: 8px; text-align: left; }
+.letter { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: var(--card-bg-color); font-weight: 600; }
+.text { min-width: 0; }
+.name, .user { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name { font-weight: 600; }
+.user { color: var(--dim); font-size: 12.5px; }
+.copy { padding: 6px; opacity: 0.7; font-size: 11px; font-weight: 600; }
+.copy:hover { opacity: 1; background: var(--hover); }
+.message { padding: 26px 20px; text-align: center; }
+.message h1 { font-size: 16px; margin: 0 0 4px; }
+.message p { margin: 0 0 16px; color: var(--dim); overflow-wrap: anywhere; }
+.main { background: var(--accent-bg-color); color: var(--accent-fg-color); font-weight: 600; padding: 8px 18px; }
+.main:hover { background: color-mix(in srgb, var(--accent-bg-color) 88%, var(--window-fg-color)); }
+footer { display: flex; gap: 8px; padding: 8px 10px 10px; }
+footer button { flex: 1; }
+#note { margin: 0; padding: 0 14px 12px; font-size: 12.5px; color: var(--dim); overflow-wrap: anywhere; }
+#note.error { color: var(--error-color); }

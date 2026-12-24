@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Vord",
+  "version": "0.1.0",
+  "description": "Fills and saves logins from Vord. Locks and unlocks with it.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAueSuMqAXvajwvr2g0io9QmmXl1UvvpFy/YWo42fSHChEkEd4p/LqiD7C03SnSSEitxAK+x14UtQ2T0z8cH2Xb4q7+kQSj07B+cAzjj8kUZlLvFHEJbw8BKKJl9+msNS1QCY6hd3tEeOtJ2k6tOynbo+qOaw1u8uO9ZOGV2S3zAlUbZZAXhsQgZPsRKPBN5AAjP97V8OgTrfEy0JKRO6JAoHhjzbozxu3V9rmV3ST79tHXDY3jIpEiH0LjsLr+rbddoNeCc+Ss5S5Zy2nNjsGiBmw2Rfi5KM+wsuq2G3W20BIMaJIXUeqXfWcrcJhZ+ZfQVGu2qx0CwvFb9oLIUGVCwIDAQAB",
+  "minimum_chrome_version": "127",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "permissions": ["nativeMessaging", "scripting", "storage", "tabs"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Vord" },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["page.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Ctrl+Shift+Y" },
+      "description": "Open Vord's popup"
+    },
+    "fill": {
+      "suggested_key": { "default": "Ctrl+Shift+L" },
+      "description": "Fill the login for this page (unlocking Vord if it's locked)"
+    }
+  }
+}

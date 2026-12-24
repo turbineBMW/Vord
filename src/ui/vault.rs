@@ -716,6 +716,11 @@ impl VaultView {
     pub fn show_vault(&self, ui: &Rc<Ui>, vault: Rc<Vault>, loading: bool) {
         self.banner.set_revealed(false);
         super::agent::refresh_keys(ui, &vault);
+        // Without a copy on disk there's nothing yet to answer the browser
+        // with; the sync that follows brings it.
+        if !loading {
+            super::browser::refresh(ui, &vault);
+        }
         // An account used only for Secrets Manager opens on its secrets.
         // (First shown, or first synced after a login.)
         let first = self

@@ -41,6 +41,9 @@ ssh-encoding = { version = "0.2", features = ["alloc"] }
 ksni = { version = "0.3", features = ["blocking"] }
 # The SSH agent asks the kernel who's connecting (SO_PEERCRED).
 libc = "0.2"
+# The browser extension: which logins belong to a page.
+psl = "2"
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"

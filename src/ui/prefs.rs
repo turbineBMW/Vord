@@ -153,6 +153,7 @@ pub fn show(ui: &Rc<Ui>) {
     }
     page.add(&background_group(ui, &current));
     page.add(&tray_group(ui, &current));
+    page.add(&browser_group(ui, &current));
     page.add(&agent_group(ui, &current));
 
     if let Some(account) = ui.account.borrow().as_ref() {
@@ -199,7 +200,7 @@ pub fn show(ui: &Rc<Ui>) {
 fn background_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Background")
-        .description("Keeps the SSH agent there when no window is open. Open Vord from the app launcher to show it again.")
+        .description("Keeps the SSH agent and the browser extension there when no window is open. Open Vord from the app launcher to show it again.")
         .build();
     let run = adw::SwitchRow::builder()
         .title("Run in background")
@@ -270,9 +271,218 @@ fn tray_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGrou
     group
 }
 
+/// Which account the agent or the browser serves: the active one, or one
+/// that's pinned. `None` with a single account, when there's no choice.
+fn account_row(
+    pinned: Option<&String>,
+    subtitle: &str,
+    save: impl Fn(Option<String>) + 'static,
+) -> Option<adw::ComboRow> {
+    let accounts = crate::store::accounts();
+    if accounts.len() < 2 && pinned.is_none() {
+        return None;
+    }
+    let mut labels = vec!["Active account".to_string()];
+    let mut ids: Vec<Option<String>> = vec![None];
+    for account in &accounts {
+        let host = url::Url::parse(&account.server)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| account.server.clone());
+        labels.push(format!("{} on {host}", account.email));
+        ids.push(Some(account.id()));
+    }
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let row = adw::ComboRow::builder()
+        .title("Account")
+        .subtitle(subtitle)
+        .model(&gtk::StringList::new(&labels))
+        .build();
+    let selected = ids.iter().position(|id| id.as_ref() == pinned).unwrap_or(0);
+    row.set_selected(selected as u32);
+    row.connect_selected_notify(move |row| {
+        if let Some(id) = ids.get(row.selected() as usize) {
+            save(id.clone());
+        }
+    });
+    Some(row)
+}
+
+/// When to ask before a key or a login is used, and how many are remembered,
+/// with a button to forget them. The last value brings that count up to date.
+fn ask_rows(
+    ui: &Rc<Ui>,
+    thing: &'static str,
+    subtitle: &str,
+    allowed: crate::store::Allowed,
+    account: fn(&Ui) -> Option<crate::store::Account>,
+    setting: fn(&mut settings::Settings) -> &mut u32,
+) -> (adw::ComboRow, adw::ActionRow, Rc<dyn Fn()>) {
+    use super::agent::{ASK_EVERY_TIME, ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED};
+    let remembered = adw::ActionRow::builder()
+        .title(format!("Remembered {thing}s"))
+        .build();
+    let forget = gtk::Button::builder()
+        .label("Forget")
+        .valign(gtk::Align::Center)
+        .build();
+    remembered.add_suffix(&forget);
+    let refresh: Rc<dyn Fn()> = {
+        let weak = Rc::downgrade(ui);
+        let (row, button) = (remembered.clone(), forget.clone());
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let count = account(&ui).map_or(0, |a| allowed.load(&a).len());
+            row.set_visible(*setting(&mut settings::get()) == ASK_ONCE_REMEMBERED || count > 0);
+            row.set_subtitle(&match count {
+                0 => format!("No {thing}s remembered yet"),
+                1 => format!("1 {thing} allowed without asking"),
+                n => format!("{n} {thing}s allowed without asking"),
+            });
+            button.set_sensitive(count > 0);
+        })
+    };
+    let weak = Rc::downgrade(ui);
+    let count = refresh.clone();
+    forget.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Some(account) = account(&ui) {
+            allowed.clear(&account);
+            count();
+            ui.toast(&format!("Forgot remembered {thing}s"));
+        }
+    });
+    let count = refresh.clone();
+    let ask = choice_row(
+        &format!("Ask before using a {thing}"),
+        subtitle,
+        &[
+            (ASK_EVERY_TIME, "Every time"),
+            (ASK_ONCE_UNTIL_LOCKED, "Once until locked"),
+            (ASK_ONCE_REMEMBERED, "Once (remembered)"),
+            (ASK_NEVER, "Never"),
+        ],
+        *setting(&mut settings::get()),
+        move |value| {
+            settings::update(|s| *setting(s) = value);
+            count();
+        },
+    );
+    refresh();
+    (ask, remembered, refresh)
+}
+
+/// The browser extension: on or off, whose logins, how it unlocks, and
+/// where the extension is to load it.
+fn browser_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Browser Extension")
+        .description("Fills and saves logins in Chromium. It locks and unlocks with Vord: the PIN, the idle time and the lock screen all count for both.")
+        .build();
+    let on = adw::SwitchRow::builder()
+        .title("Answer the browser extension")
+        .active(current.browser)
+        .build();
+    let connected = super::browser::connected(ui);
+    on.set_subtitle(&if connected.is_empty() {
+        "No browser is connected".to_string()
+    } else {
+        glib_escape(&format!("Connected: {}", connected.join(", ")))
+    });
+    let weak = Rc::downgrade(ui);
+    on.connect_active_notify(move |row| {
+        let on = row.is_active();
+        settings::update(|s| s.browser = on);
+        if let Some(ui) = weak.upgrade() {
+            if on {
+                super::browser::start(&ui);
+            } else {
+                super::browser::stop(&ui);
+            }
+        }
+    });
+    group.add(&on);
+
+    let (ask, remembered, refresh) = ask_rows(
+        ui,
+        "login",
+        "Vord shows which one, and for what site",
+        crate::store::Allowed::Browser,
+        super::browser::target_account,
+        |s| &mut s.browser_ask,
+    );
+    let weak = Rc::downgrade(ui);
+    let account = account_row(
+        current.browser_account.as_ref(),
+        "A chosen account stays unlocked for the browser when you switch accounts in Vord",
+        move |id| {
+            settings::update(|s| s.browser_account = id);
+            if let Some(ui) = weak.upgrade() {
+                super::browser::account_changed(&ui);
+            }
+            refresh();
+        },
+    );
+    if let Some(row) = account {
+        on.bind_property("active", &row, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&row);
+    }
+
+    for row in [ask.upcast_ref::<gtk::Widget>(), remembered.upcast_ref()] {
+        on.bind_property("active", row, "sensitive")
+            .sync_create()
+            .build();
+    }
+    group.add(&ask);
+    group.add(&remembered);
+
+    if super::agent::resolved_askpass().is_some() {
+        let askpass = adw::SwitchRow::builder()
+            .title("Ask in the password dialog")
+            .subtitle("Unlock and allow logins there, rather than in Vord's window")
+            .active(current.browser_askpass)
+            .build();
+        askpass.connect_active_notify(|row| {
+            let on = row.is_active();
+            settings::update(|s| s.browser_askpass = on);
+        });
+        on.bind_property("active", &askpass, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&askpass);
+    }
+
+    if let Some(dir) = crate::browser::extension_dir() {
+        let dir = dir.display().to_string();
+        let folder = adw::ActionRow::builder()
+            .title("Extension folder")
+            .subtitle(glib_escape(&dir))
+            .subtitle_selectable(true)
+            .tooltip_text("In chrome://extensions, turn on Developer mode, then Load unpacked")
+            .css_classes(["property", "monospace-value"])
+            .build();
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let weak = Rc::downgrade(ui);
+        copy.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.copy("Folder", &dir, false);
+            }
+        });
+        folder.add_suffix(&copy);
+        group.add(&folder);
+    }
+    group
+}
+
 /// The SSH agent: on or off, where it listens, which account it serves, when it asks.
 fn agent_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGroup {
-    use super::agent::{ASK_EVERY_TIME, ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED};
     let path = crate::agent::socket_path();
     let group = adw::PreferencesGroup::builder()
         .title("SSH Agent")
@@ -321,111 +531,41 @@ fn agent_group(ui: &Rc<Ui>, current: &settings::Settings) -> adw::PreferencesGro
         .build();
     group.add(&socket);
 
-    let remembered_row = adw::ActionRow::builder().title("Remembered keys").build();
-    let forget_button = gtk::Button::builder()
-        .label("Forget")
-        .valign(gtk::Align::Center)
-        .build();
-    remembered_row.add_suffix(&forget_button);
-    on.bind_property("active", &remembered_row, "sensitive")
-        .sync_create()
-        .build();
-    let refresh_remembered: Rc<dyn Fn()> = {
-        let weak = Rc::downgrade(ui);
-        let row = remembered_row.clone();
-        let button = forget_button.clone();
-        Rc::new(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let count = super::agent::target_account(&ui)
-                .map(|a| crate::store::load_ssh_allowed(&a).len())
-                .unwrap_or(0);
-            let show = settings::get().ssh_agent_ask == ASK_ONCE_REMEMBERED || count > 0;
-            row.set_visible(show);
-            row.set_subtitle(&match count {
-                0 => "No keys remembered yet".into(),
-                1 => "1 key allowed without asking".into(),
-                n => format!("{n} keys allowed without asking"),
-            });
-            button.set_sensitive(count > 0);
-        })
-    };
-    {
-        let weak = Rc::downgrade(ui);
-        let refresh = refresh_remembered.clone();
-        forget_button.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                if let Some(account) = super::agent::target_account(&ui) {
-                    crate::store::clear_ssh_allowed(&account);
-                    refresh();
-                    ui.toast("Forgot remembered SSH keys");
-                }
-            }
-        });
-    }
-
-    let accounts = crate::store::accounts();
-    if accounts.len() > 1 || current.ssh_agent_account.is_some() {
-        let mut labels = vec!["Active account".to_string()];
-        let mut ids: Vec<Option<String>> = vec![None];
-        for account in &accounts {
-            let host = url::Url::parse(&account.server)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| account.server.clone());
-            labels.push(format!("{} on {host}", account.email));
-            ids.push(Some(account.id()));
-        }
-        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&label_refs);
-        let account_row = adw::ComboRow::builder()
-            .title("Account")
-            .subtitle("A chosen account stays unlocked for SSH when you switch accounts in Vord")
-            .model(&model)
-            .build();
-        let selected = ids
-            .iter()
-            .position(|id| *id == current.ssh_agent_account)
-            .unwrap_or(0);
-        account_row.set_selected(selected as u32);
-        let weak = Rc::downgrade(ui);
-        let refresh = refresh_remembered.clone();
-        account_row.connect_selected_notify(move |row| {
-            if let Some(id) = ids.get(row.selected() as usize) {
-                settings::update(|s| s.ssh_agent_account = id.clone());
-                if let Some(ui) = weak.upgrade() {
-                    super::agent::account_changed(&ui);
-                }
-                refresh();
-            }
-        });
-        on.bind_property("active", &account_row, "sensitive")
+    let (ask, remembered, refresh) = ask_rows(
+        ui,
+        "key",
+        "Vord shows which program wants it",
+        crate::store::Allowed::Ssh,
+        super::agent::target_account,
+        |s| &mut s.ssh_agent_ask,
+    );
+    for row in [ask.upcast_ref::<gtk::Widget>(), remembered.upcast_ref()] {
+        on.bind_property("active", row, "sensitive")
             .sync_create()
             .build();
-        group.add(&account_row);
     }
 
-    let refresh = refresh_remembered.clone();
-    let ask = choice_row(
-        "Ask before using a key",
-        "Vord shows which program wants it",
-        &[
-            (ASK_EVERY_TIME, "Every time"),
-            (ASK_ONCE_UNTIL_LOCKED, "Once until locked"),
-            (ASK_ONCE_REMEMBERED, "Once (remembered)"),
-            (ASK_NEVER, "Never"),
-        ],
-        current.ssh_agent_ask,
-        move |value| {
-            settings::update(|s| s.ssh_agent_ask = value);
+    let weak = Rc::downgrade(ui);
+    let account = account_row(
+        current.ssh_agent_account.as_ref(),
+        "A chosen account stays unlocked for SSH when you switch accounts in Vord",
+        move |id| {
+            settings::update(|s| s.ssh_agent_account = id);
+            if let Some(ui) = weak.upgrade() {
+                super::agent::account_changed(&ui);
+            }
             refresh();
         },
     );
-    on.bind_property("active", &ask, "sensitive")
-        .sync_create()
-        .build();
+    if let Some(row) = account {
+        on.bind_property("active", &row, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&row);
+    }
+
     group.add(&ask);
-    refresh_remembered();
-    group.add(&remembered_row);
+    group.add(&remembered);
 
     let program = super::agent::resolved_askpass();
     let askpass = adw::SwitchRow::builder()

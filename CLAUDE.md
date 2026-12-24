@@ -33,6 +33,16 @@ src/agent.rs     the SSH agent: socket in $XDG_RUNTIME_DIR/vord, list + sign (RS
                  before signing (every time, once until locked, once remembered via
                  ssh_allowed.json item UUIDs, or never), and waits for an unlock
                  (a list request too, before the first unlock: names aren't cached)
+src/socket.rs    both sockets: listening, stopping, who connected
+src/browser.rs   the browser extension's bridge (`vord` started by the browser with a
+                 chrome-extension:// argument relays frames to browser.sock), Vord's end
+                 of it, and the native messaging manifests; ui/browser.rs answers: its
+                 account (pinned or active; agent::give shares one unlock between the
+                 agent and the browser), asking before a login leaves (browser_ask, as
+                 ssh_agent_ask; remembered in browser_allowed.json), fill, copy, check, save
+src/matching.rs  which logins belong to a page: Bitwarden's URI match rules
+extension/       the extension (MV3, no build step): background.js talks to Vord,
+                 page.js finds and fills fields and shows the save bar, popup.*
 src/askpass.rs   $SSH_ASKPASS (OpenSSH protocol, plus Omarchy's ASKPASS_REASON), with
                  remembered-path and omarchy-askpass fallbacks for XDG autostart: the
                  agent's unlock, Allow/Deny and master-password re-prompt when
@@ -129,6 +139,10 @@ tests/two-factor.js  turns on authenticator + email 2FA for it; prints TOTP / em
   `Ui::present_dialog` so locking closes them.
 - Servers hide item types from old clients (Vaultwarden drops SSH keys before 2024.12);
   `api::CLIENT_VERSION` is sent on every request for that reason.
+- **The extension holds nothing from the vault.** Messages from page.js can be forged by
+  a page's process, so none may get a secret back; Vord, not the extension, decides what
+  matches a page. `browser::Reply` answers "cancelled" when dropped. Its id comes from the
+  `key` in extension/manifest.json (`browser::EXTENSION_ID`).
 - Commits: Conventional Commits, terse.
 
 ## Testing against a real server

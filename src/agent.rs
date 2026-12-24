@@ -11,15 +11,14 @@
 //! can still offer one), asks the user before a key is used, and hands
 //! over the private key only for that one signature.
 
+use crate::socket::{self, Server};
 use rsa::signature::{SignatureEncoding, Signer};
 use ssh_key::private::KeypairData;
 use ssh_key::PrivateKey;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -63,10 +62,7 @@ pub enum Request {
 
 /// Where the agent listens.
 pub fn socket_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    runtime.join("vord").join("ssh-agent.sock")
+    socket::dir().join("ssh-agent.sock")
 }
 
 /// The public key's wire form, from an `ssh-ed25519 AAAA… comment` line.
@@ -77,32 +73,8 @@ pub fn public_blob(openssh: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// The listening agent. Dropping it stops listening at once; connections
-/// already open run on until they close.
-pub struct Server {
-    path: PathBuf,
-    /// Never written to: closing it wakes the accept thread.
-    _stop: UnixStream,
-}
-
-impl Server {
-    /// The socket's path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        // Here, not on the accept thread, which could otherwise remove the
-        // socket of an agent started right after this one.
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Listen until the [`Server`] is dropped. Returns once the socket is bound;
-/// accepting happens on a thread of its own, asleep until someone connects.
-/// `ask` is called from connection threads.
+/// Listen until the [`Server`] is dropped. `ask` is called from connection
+/// threads.
 pub fn serve(ask: impl Fn(Request) + Send + Sync + 'static) -> std::io::Result<Server> {
     serve_at(socket_path(), ask)
 }
@@ -111,131 +83,7 @@ fn serve_at(
     path: PathBuf,
     ask: impl Fn(Request) + Send + Sync + 'static,
 ) -> std::io::Result<Server> {
-    let dir = path.parent().expect("a directory");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    // A socket left by an earlier run (Vord is single-instance).
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    // The client may be gone again between the wake-up and the accept.
-    listener.set_nonblocking(true)?;
-    let (stop, stopped) = UnixStream::pair()?;
-    let ask = Arc::new(ask);
-    std::thread::Builder::new()
-        .name("vord-ssh-agent".into())
-        .spawn(move || {
-            while wait_for_client(&listener, &stopped) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let ask = ask.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("vord-ssh-agent-client".into())
-                            .spawn(move || {
-                                if let Err(error) = handle(stream, &*ask) {
-                                    log::debug!("ssh agent: a connection ended: {error}");
-                                }
-                            });
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(error) => {
-                        log::warn!("ssh agent: {error}");
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        })?;
-    Ok(Server { path, _stop: stop })
-}
-
-/// Sleep until a client connects (true) or the other end of `stopped`
-/// closes (false).
-fn wait_for_client(listener: &UnixListener, stopped: &UnixStream) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut fds = [stopped.as_raw_fd(), listener.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    loop {
-        // SAFETY: `fds` is an array of the length given, and both
-        // descriptors stay open for the call.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } >= 0 {
-            return fds[0].revents == 0;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            log::warn!("ssh agent: {error}");
-            std::thread::sleep(Duration::from_secs(1));
-        }
-    }
-}
-
-/// Who's on the other end: its process name, and its parent's
-/// ("ssh, from git"). Refuses another user's process.
-fn peer(stream: &UnixStream) -> std::io::Result<String> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: SO_PEERCRED fills a ucred of the size given.
-    let ok = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if ok != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: getuid can't fail.
-    if cred.uid != unsafe { libc::getuid() } {
-        return Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            "another user's process",
-        ));
-    }
-    Ok(process_name(cred.pid))
-}
-
-fn process_name(pid: i32) -> String {
-    let comm = |pid: i32| {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|c| c.trim().to_string())
-    };
-    let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            // The name is in parentheses and may hold spaces; the parent's
-            // pid is the second field after it.
-            let rest = &stat[stat.rfind(')')? + 1..];
-            rest.split_whitespace().nth(1)?.parse::<i32>().ok()
-        })
-        .and_then(comm);
-    match (comm(pid), parent) {
-        (Some(name), Some(parent)) if parent != name && !is_shell(&parent) => {
-            format!("{name}, from {parent}")
-        }
-        (Some(name), _) => name,
-        (None, _) => "A program".into(),
-    }
-}
-
-fn is_shell(name: &str) -> bool {
-    matches!(name, "bash" | "zsh" | "fish" | "sh" | "dash" | "nu")
+    socket::serve(path, "vord-ssh-agent", move |stream| handle(stream, &ask))
 }
 
 fn read_message(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
@@ -283,8 +131,7 @@ impl<'a> Reader<'a> {
 
 /// Serve one connection until it closes.
 fn handle(mut stream: UnixStream, ask: &dyn Fn(Request)) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    let process = peer(&stream)?;
+    let process = socket::process_name(socket::peer(&stream)?);
     while let Some(message) = read_message(&mut stream)? {
         let answer = answer(&message, &process, ask).unwrap_or_else(|| vec![FAILURE]);
         write_message(&mut stream, &answer)?;
@@ -392,6 +239,7 @@ mod tests {
     use super::*;
     use rsa::signature::Verifier;
     use ssh_key::Algorithm;
+    use std::sync::Arc;
 
     fn key(algorithm: Algorithm) -> PrivateKey {
         let mut rng = rand::rngs::OsRng;

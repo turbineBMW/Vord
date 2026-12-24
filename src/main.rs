@@ -3,6 +3,7 @@ mod agent;
 mod api;
 mod askpass;
 mod autostart;
+mod browser;
 mod clipboard;
 mod crypto;
 mod edit;
@@ -10,6 +11,7 @@ mod export;
 mod generator;
 mod icons;
 mod live;
+mod matching;
 mod omarchy;
 mod screenlock;
 mod secrets;
@@ -17,6 +19,7 @@ mod send;
 mod session;
 mod settings;
 mod sidebar;
+mod socket;
 mod store;
 mod totp;
 mod tray;
@@ -31,6 +34,9 @@ pub const APP_ID: &str = "io.github.turbinebmw.Vord";
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::new().filter_or("VORD_LOG", "vord=info")).init();
     let args: Vec<String> = std::env::args().collect();
+    if browser::started_by_browser(&args) {
+        return Ok(browser::bridge()?);
+    }
     match args.get(1).map(String::as_str) {
         Some("login") => cli_login(&args[2..]),
         Some("list") => cli_list(),
@@ -105,6 +111,7 @@ fn run_app(hidden: bool) {
         }
         window.replace(Some(ui::build(app, !hidden.replace(false))));
     });
+    app.connect_shutdown(|_| clipboard::stop_wl_copy());
     app.run_with_args::<&str>(&[]);
 }
 

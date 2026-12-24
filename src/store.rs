@@ -378,45 +378,62 @@ pub fn save_pin(account: &Account, state: &PinState) {
     }
 }
 
-/// Item ids of SSH keys the user allowed permanently for this account.
-/// Only cipher UUIDs (already plaintext in `vault.json`), never decrypted names or keys.
-pub fn load_ssh_allowed(account: &Account) -> BTreeSet<String> {
-    fs::read(account.dir().join("ssh_allowed.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// What the user allowed for good, by item id. Only cipher UUIDs (already
+/// plaintext in `vault.json`), never decrypted names or keys.
+#[derive(Clone, Copy)]
+pub enum Allowed {
+    /// SSH keys that may sign.
+    Ssh,
+    /// Logins the browser may have.
+    Browser,
 }
 
-pub fn save_ssh_allowed(account: &Account, allowed: &BTreeSet<String>) {
-    if !account.exists() {
-        return;
+impl Allowed {
+    fn path(self, account: &Account) -> PathBuf {
+        account.dir().join(match self {
+            Self::Ssh => "ssh_allowed.json",
+            Self::Browser => "browser_allowed.json",
+        })
     }
-    let path = account.dir().join("ssh_allowed.json");
-    let result = if allowed.is_empty() {
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+
+    pub fn load(self, account: &Account) -> BTreeSet<String> {
+        fs::read(self.path(account))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(self, account: &Account, allowed: &BTreeSet<String>) {
+        if !account.exists() {
+            return;
         }
-    } else {
-        write_private(
-            &path,
-            &serde_json::to_vec_pretty(allowed).expect("serialisable"),
-        )
-    };
-    if let Err(error) = result {
-        log::error!("could not save {}: {error}", path.display());
+        let path = self.path(account);
+        let result = if allowed.is_empty() {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        } else {
+            write_private(
+                &path,
+                &serde_json::to_vec_pretty(allowed).expect("serialisable"),
+            )
+        };
+        if let Err(error) = result {
+            log::error!("could not save {}: {error}", path.display());
+        }
     }
-}
 
-pub fn allow_ssh_key(account: &Account, item_id: &str) {
-    let mut allowed = load_ssh_allowed(account);
-    if allowed.insert(item_id.to_string()) {
-        save_ssh_allowed(account, &allowed);
+    pub fn add(self, account: &Account, item_id: &str) {
+        let mut allowed = self.load(account);
+        if allowed.insert(item_id.to_string()) {
+            self.save(account, &allowed);
+        }
     }
-}
 
-pub fn clear_ssh_allowed(account: &Account) {
-    save_ssh_allowed(account, &BTreeSet::new());
+    pub fn clear(self, account: &Account) {
+        self.save(account, &BTreeSet::new());
+    }
 }
 
 /// Log out of an account: forget it, its cached vault and its PIN.
@@ -472,28 +489,29 @@ mod tests {
         assert!(load_vault(&old).unwrap().get("mine").is_none());
 
         // Remembered SSH key approvals: 0600, per account, gone on logout.
-        allow_ssh_key(&new, "key-b");
-        allow_ssh_key(&new, "key-a");
-        allow_ssh_key(&new, "key-a");
+        Allowed::Ssh.add(&new, "key-b");
+        assert!(Allowed::Browser.load(&new).is_empty());
+        Allowed::Ssh.add(&new, "key-a");
+        Allowed::Ssh.add(&new, "key-a");
         assert_eq!(
-            load_ssh_allowed(&new),
+            Allowed::Ssh.load(&new),
             BTreeSet::from(["key-a".to_string(), "key-b".to_string()])
         );
-        assert!(load_ssh_allowed(&old).is_empty());
+        assert!(Allowed::Ssh.load(&old).is_empty());
         let mode = fs::metadata(new.dir().join("ssh_allowed.json"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        clear_ssh_allowed(&new);
+        Allowed::Ssh.clear(&new);
         assert!(!new.dir().join("ssh_allowed.json").exists());
-        allow_ssh_key(&new, "key-c");
+        Allowed::Ssh.add(&new, "key-c");
 
         // Logged out of: gone, and a late save doesn't bring it back.
         forget(&new);
         new.save();
         update_vault(&new, |_| {});
-        allow_ssh_key(&new, "key-after-logout");
+        Allowed::Ssh.add(&new, "key-after-logout");
         save_pin(
             &new,
             &PinState {
