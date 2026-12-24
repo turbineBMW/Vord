@@ -179,6 +179,89 @@ pub fn process_name(pid: i32) -> String {
     }
 }
 
+/// A program, to tell the ones allowed to use something from the rest: the
+/// file it runs, and its name (scripts share their interpreter's file).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct App {
+    exe: PathBuf,
+    pub name: String,
+}
+
+impl App {
+    fn of(pid: i32) -> Option<Self> {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(Self {
+            exe,
+            name: comm(pid)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn test(name: &str) -> Self {
+        Self {
+            exe: Path::new("/usr/bin").join(name),
+            name: name.into(),
+        }
+    }
+}
+
+/// The program `pid` works for: `git`, when git started OpenSSH; otherwise
+/// itself, as when `ssh` was typed in a terminal. `None` when that can't be
+/// told.
+pub fn app(pid: i32) -> Option<App> {
+    let own = App::of(pid)?;
+    let openssh = own
+        .exe
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("ssh"));
+    if !openssh {
+        return Some(own);
+    }
+    let parent = parent(pid)?;
+    // Orphaned, or started by the session: nobody in particular.
+    if parent <= 1 || comm(parent).is_some_and(|n| is_shell(&n) || n == "systemd") {
+        return Some(own);
+    }
+    App::of(parent)
+}
+
+/// The program that started `pid`.
+pub fn parent_app(pid: i32) -> Option<App> {
+    parent(pid).and_then(App::of)
+}
+
 fn is_shell(name: &str) -> bool {
     matches!(name, "bash" | "zsh" | "fish" | "sh" | "dash" | "nu")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_known_by_its_file() {
+        let me = app(std::process::id() as i32).unwrap();
+        assert_eq!(me.exe, std::env::current_exe().unwrap());
+        assert!(app(-1).is_none());
+    }
+
+    /// `ssh` started by a program counts as that program.
+    #[test]
+    fn openssh_works_for_its_parent() {
+        // Waits for a key on its stdin.
+        let Ok(mut keygen) = std::process::Command::new("ssh-keygen")
+            .args(["-l", "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("no ssh-keygen; skipped");
+            return;
+        };
+        let found = app(keygen.id() as i32);
+        let _ = keygen.kill();
+        let _ = keygen.wait();
+        assert_eq!(found, App::of(std::process::id() as i32));
+    }
 }

@@ -7,12 +7,17 @@
 //! on stdout, and exit status 0 means OK. With `SSH_ASKPASS_PROMPT=confirm`
 //! it's a yes/no question with nothing to type. `ASKPASS_REASON` is
 //! Omarchy's: a sentence its dialog shows under the prompt; other askpass
-//! programs ignore it.
+//! programs ignore it. So are the other `ASKPASS_` variables:
+//! `ASKPASS_ACTION` labels its button, and `ASKPASS_KEEP` (seconds and `lock`,
+//! separated by commas) has it offer to let the approval last, under the
+//! sentence in `ASKPASS_KEEP_LABEL`. What was picked comes back as one more
+//! line of stdout, `keep=300`; without that line it's for this once.
 //!
 //! Every call blocks until the user answers: run them on a worker.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// The session's askpass program from `$SSH_ASKPASS`, if set and usable.
@@ -72,35 +77,91 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Ask for something to type (a PIN, a password). `None` when cancelled or
-/// the program couldn't run.
-pub fn secret(program: &Path, prompt: &str, reason: &str) -> Option<Zeroizing<String>> {
-    let output = run(program, prompt, reason, false)?;
-    let mut text = Zeroizing::new(String::from_utf8(output.to_vec()).ok()?);
-    while text.ends_with(['\n', '\r']) {
-        text.pop();
-    }
-    Some(text)
+/// How long an approval lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Once,
+    For(Duration),
+    UntilLocked,
 }
 
-/// Ask yes or no.
-pub fn confirm(program: &Path, prompt: &str, reason: &str) -> bool {
-    run(program, prompt, reason, true).is_some()
+/// What `ASKPASS_KEEP` offers.
+const KEEP: &str = "300,900,3600,lock";
+
+impl Keep {
+    /// The `keep=` line, taken only when it's one of those offered.
+    fn read(line: &str) -> Self {
+        let Some(picked) = line.trim_end().strip_prefix("keep=") else {
+            return Self::Once;
+        };
+        if !KEEP.split(',').any(|offered| offered == picked) {
+            return Self::Once;
+        }
+        match picked.parse() {
+            Ok(seconds) => Self::For(Duration::from_secs(seconds)),
+            Err(_) => Self::UntilLocked,
+        }
+    }
+}
+
+/// What to ask.
+#[derive(Clone, Debug, Default)]
+pub struct Question {
+    pub prompt: String,
+    pub reason: String,
+    /// The button's label, where "Authorize" or "Allow" says too little.
+    pub action: Option<String>,
+    /// Offer to let the approval last; the sentence says for whom and what.
+    pub keep: Option<String>,
+}
+
+/// Ask for something to type (a PIN, a password). `None` when cancelled or
+/// the program couldn't run.
+pub fn secret(program: &Path, question: &Question) -> Option<(Zeroizing<String>, Keep)> {
+    let output = run(program, question, false)?;
+    let text = std::str::from_utf8(&output).ok()?;
+    let (secret, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let secret = Zeroizing::new(secret.trim_end_matches('\r').to_string());
+    Some((secret, keep(question, rest)))
+}
+
+/// Ask yes or no; `None` is no.
+pub fn confirm(program: &Path, question: &Question) -> Option<Keep> {
+    let output = run(program, question, true)?;
+    Some(keep(question, std::str::from_utf8(&output).unwrap_or("")))
+}
+
+fn keep(question: &Question, output: &str) -> Keep {
+    match question.keep {
+        Some(_) => output
+            .lines()
+            .map(Keep::read)
+            .find(|keep| *keep != Keep::Once)
+            .unwrap_or(Keep::Once),
+        None => Keep::Once,
+    }
 }
 
 /// Stdout when the program says OK.
-fn run(program: &Path, prompt: &str, reason: &str, confirm: bool) -> Option<Zeroizing<Vec<u8>>> {
+fn run(program: &Path, question: &Question, confirm: bool) -> Option<Zeroizing<Vec<u8>>> {
     let mut command = Command::new(program);
     command
-        .arg(prompt)
-        .env("ASKPASS_REASON", reason)
+        .arg(&question.prompt)
+        .env("ASKPASS_REASON", &question.reason)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    if confirm {
-        command.env("SSH_ASKPASS_PROMPT", "confirm");
-    } else {
-        command.env_remove("SSH_ASKPASS_PROMPT");
+    let keep = question.keep.is_some().then_some(KEEP);
+    for (name, value) in [
+        ("SSH_ASKPASS_PROMPT", confirm.then_some("confirm")),
+        ("ASKPASS_ACTION", question.action.as_deref()),
+        ("ASKPASS_KEEP", keep),
+        ("ASKPASS_KEEP_LABEL", question.keep.as_deref()),
+    ] {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
     }
     let output = match command.output() {
         Ok(output) => output,
@@ -126,32 +187,76 @@ mod tests {
         path
     }
 
+    fn question(prompt: &str, reason: &str) -> Question {
+        Question {
+            prompt: prompt.into(),
+            reason: reason.into(),
+            ..Question::default()
+        }
+    }
+
     #[test]
     fn passes_prompt_and_reason_and_trims_the_answer() {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(
             dir.path(),
-            r#"printf '%s|%s|%s\n' "$1" "$ASKPASS_REASON" "${SSH_ASKPASS_PROMPT:-none}""#,
+            r#"printf '%s|%s|%s|%s\n' "$1" "$ASKPASS_REASON" "${SSH_ASKPASS_PROMPT:-none}" "${ASKPASS_KEEP:-none}""#,
         );
-        let answer = secret(&program, "Vord PIN", "git wants a key").unwrap();
-        assert_eq!(answer.as_str(), "Vord PIN|git wants a key|none");
+        let (answer, keep) = secret(&program, &question("Vord PIN", "git wants a key")).unwrap();
+        assert_eq!(answer.as_str(), "Vord PIN|git wants a key|none|none");
+        assert_eq!(keep, Keep::Once);
     }
 
     #[test]
     fn confirm_sets_the_openssh_mode() {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(dir.path(), r#"[ "$SSH_ASKPASS_PROMPT" = confirm ]"#);
-        assert!(confirm(&program, "Use SSH key?", ""));
-        assert!(secret(&program, "PIN", "").is_none());
+        assert_eq!(
+            confirm(&program, &question("Use SSH key?", "")),
+            Some(Keep::Once)
+        );
+        assert!(secret(&program, &question("PIN", "")).is_none());
+    }
+
+    #[test]
+    fn an_approval_lasts_only_as_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = Question {
+            keep: Some("Let git use “GitHub”".into()),
+            action: Some("Unlock".into()),
+            ..question("PIN", "")
+        };
+        let program = fake(
+            dir.path(),
+            r#"[ "$ASKPASS_KEEP_LABEL$ASKPASS_ACTION" ] && echo 1234; echo keep=${ASKPASS_KEEP##*,}"#,
+        );
+        let (pin, keep) = secret(&program, &offer).unwrap();
+        assert_eq!((pin.as_str(), keep), ("1234", Keep::UntilLocked));
+        // Not offered, so not taken.
+        assert_eq!(confirm(&program, &question("Use?", "")), Some(Keep::Once));
+
+        for (line, keep) in [
+            ("keep=300", Keep::For(Duration::from_secs(300))),
+            ("keep=3600", Keep::For(Duration::from_secs(3600))),
+            ("keep=999999", Keep::Once),
+            ("", Keep::Once),
+        ] {
+            let program = fake(dir.path(), &format!("echo '{line}'"));
+            assert_eq!(confirm(&program, &offer), Some(keep), "{line}");
+        }
+        // A password that looks like the line is a password.
+        let program = fake(dir.path(), "echo keep=300");
+        let (password, keep) = secret(&program, &offer).unwrap();
+        assert_eq!((password.as_str(), keep), ("keep=300", Keep::Once));
     }
 
     #[test]
     fn cancelling_or_a_missing_program_is_no() {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(dir.path(), "exit 1");
-        assert!(secret(&program, "PIN", "").is_none());
-        assert!(!confirm(&program, "Use SSH key?", ""));
-        assert!(secret(&dir.path().join("missing"), "PIN", "").is_none());
+        assert!(secret(&program, &question("PIN", "")).is_none());
+        assert!(confirm(&program, &question("Use SSH key?", "")).is_none());
+        assert!(secret(&dir.path().join("missing"), &question("PIN", "")).is_none());
     }
 
     #[test]

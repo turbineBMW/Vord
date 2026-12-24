@@ -11,7 +11,7 @@
 //! can still offer one), asks the user before a key is used, and hands
 //! over the private key only for that one signature.
 
-use crate::socket::{self, Server};
+use crate::socket::{self, App, Server};
 use rsa::signature::{SignatureEncoding, Signer};
 use ssh_key::private::KeypairData;
 use ssh_key::PrivateKey;
@@ -27,6 +27,7 @@ const REQUEST_IDENTITIES: u8 = 11;
 const IDENTITIES_ANSWER: u8 = 12;
 const SIGN_REQUEST: u8 = 13;
 const SIGN_RESPONSE: u8 = 14;
+const EXTENSION: u8 = 27;
 const RSA_SHA2_256: u32 = 2;
 const RSA_SHA2_512: u32 = 4;
 /// Bigger requests are refused; a signature request is a few KiB.
@@ -42,20 +43,52 @@ pub struct Identity {
     pub comment: String,
 }
 
+/// Who asks.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    /// "ssh, from git", for prompts.
+    pub process: String,
+    pub pid: i32,
+    /// The program an approval can be given to for a while. `None` when it
+    /// isn't known, or when ssh passes on a request from the other end of a
+    /// connection (agent forwarding): that server is asked about every time.
+    pub app: Option<App>,
+    pub forwarded: bool,
+}
+
+impl Caller {
+    fn of(pid: i32) -> Self {
+        Self {
+            process: socket::process_name(pid),
+            pid,
+            app: socket::app(pid),
+            forwarded: false,
+        }
+    }
+
+    fn forwarded(&mut self) {
+        if !self.forwarded {
+            self.forwarded = true;
+            self.app = None;
+            self.process.push_str(" (forwarded from a remote host)");
+        }
+    }
+}
+
 /// What a connection asks the window. The answer goes back on `reply`;
 /// dropping it refuses.
 pub enum Request {
-    /// The keys to offer. `process` is who asked (the unlock prompt names
-    /// it when the keys aren't known yet).
+    /// The keys to offer. The unlock prompt names the caller when the keys
+    /// aren't known yet.
     List {
-        process: String,
+        caller: Caller,
         reply: mpsc::Sender<Vec<Identity>>,
     },
     /// The private key (OpenSSH format) for the key whose public half is
-    /// `blob`, if the user allows `process` to use it.
+    /// `blob`, if the user allows the caller to use it.
     Sign {
         blob: Vec<u8>,
-        process: String,
+        caller: Caller,
         reply: mpsc::Sender<Zeroizing<String>>,
     },
 }
@@ -131,21 +164,41 @@ impl<'a> Reader<'a> {
 
 /// Serve one connection until it closes.
 fn handle(mut stream: UnixStream, ask: &dyn Fn(Request)) -> std::io::Result<()> {
-    let process = socket::process_name(socket::peer(&stream)?);
+    let mut caller = Caller::of(socket::peer(&stream)?);
     while let Some(message) = read_message(&mut stream)? {
-        let answer = answer(&message, &process, ask).unwrap_or_else(|| vec![FAILURE]);
+        if is_forwarded(&message) {
+            caller.forwarded();
+        }
+        let answer = answer(&message, &caller, ask).unwrap_or_else(|| vec![FAILURE]);
         write_message(&mut stream, &answer)?;
     }
     Ok(())
 }
 
-fn answer(message: &[u8], process: &str, ask: &dyn Fn(Request)) -> Option<Vec<u8>> {
+/// Whether this is ssh saying (`session-bind@openssh.com`) that what follows
+/// comes from the far end of a connection. One that can't be read counts.
+fn is_forwarded(message: &[u8]) -> bool {
+    let Some((&EXTENSION, body)) = message.split_first() else {
+        return false;
+    };
+    let mut reader = Reader(body);
+    if reader.string() != Some(b"session-bind@openssh.com") {
+        return false;
+    }
+    // The host key, the session's id and its signature, then the flag.
+    let flag = (0..3)
+        .try_for_each(|_| reader.string().map(drop))
+        .and_then(|()| reader.0.first());
+    flag != Some(&0)
+}
+
+fn answer(message: &[u8], caller: &Caller, ask: &dyn Fn(Request)) -> Option<Vec<u8>> {
     let (&kind, body) = message.split_first()?;
     match kind {
         REQUEST_IDENTITIES => {
             let (reply, answer) = mpsc::channel();
             ask(Request::List {
-                process: process.to_string(),
+                caller: caller.clone(),
                 reply,
             });
             let keys = answer.recv_timeout(WAIT).ok()?;
@@ -165,7 +218,7 @@ fn answer(message: &[u8], process: &str, ask: &dyn Fn(Request)) -> Option<Vec<u8
             let (reply, answer) = mpsc::channel();
             ask(Request::Sign {
                 blob,
-                process: process.to_string(),
+                caller: caller.clone(),
                 reply,
             });
             let private = answer.recv_timeout(WAIT).ok()?;
@@ -346,10 +399,10 @@ mod tests {
                 }
                 Request::Sign {
                     blob,
-                    process,
+                    caller,
                     reply,
                 } => {
-                    asked.lock().unwrap().push(process);
+                    asked.lock().unwrap().push(caller.process);
                     if let Some((_, pem)) = keys.iter().find(|(i, _)| i.blob == blob) {
                         let _ = reply.send(pem.clone());
                     }
@@ -465,6 +518,33 @@ mod tests {
         drop(second);
         gone(second_ended);
         assert!(!path.exists());
+    }
+
+    /// ssh binds a connection to its session first, and says whether it's
+    /// for the session itself or for the server at its other end.
+    #[test]
+    fn hears_of_forwarding() {
+        let bind = |flag: &[u8]| {
+            let mut message = vec![EXTENSION];
+            put_string(&mut message, b"session-bind@openssh.com");
+            for part in [&b"host key"[..], b"session", b"signature"] {
+                put_string(&mut message, part);
+            }
+            message.extend(flag);
+            message
+        };
+        assert!(!is_forwarded(&bind(&[0])));
+        assert!(is_forwarded(&bind(&[1])));
+        assert!(is_forwarded(&bind(&[])));
+        assert!(!is_forwarded(&[REQUEST_IDENTITIES]));
+        let mut other = vec![EXTENSION];
+        put_string(&mut other, b"query");
+        assert!(!is_forwarded(&other));
+
+        let mut caller = Caller::of(std::process::id() as i32);
+        assert!(caller.app.is_some());
+        caller.forwarded();
+        assert!(caller.app.is_none() && caller.process.contains("remote host"));
     }
 
     #[test]

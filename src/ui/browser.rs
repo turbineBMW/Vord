@@ -16,11 +16,15 @@
 //! which then stays unlocked for the browser whichever account the window
 //! shows. When both are pinned to the same one, one unlock serves both.
 
-use super::agent::{ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED};
+use super::agent::{
+    For, Reason, ASK_EVERY_TIME, ASK_NEVER, ASK_ONCE_REMEMBERED, ASK_ONCE_UNTIL_LOCKED,
+};
 use super::Ui;
+use crate::askpass::{Keep, Question};
 use crate::browser::{self, Client, Event, Message, Reply};
 use crate::crypto::SymmetricKey;
 use crate::edit;
+use crate::grants::Grants;
 use crate::matching::{self, Fit};
 use crate::session;
 use crate::settings;
@@ -45,6 +49,8 @@ const REPROMPT: Duration = Duration::from_secs(60);
 /// With "Every time", an Allow covers the few requests of the one fill it was
 /// for: each frame of the page, and the code to copy.
 const SAME_FILL: Duration = Duration::from_secs(5);
+/// After an unlock for a page, how long the user has to pick its login.
+const PICK: Duration = Duration::from_secs(60);
 /// The most items a search answers with.
 const FOUND: usize = 50;
 
@@ -53,6 +59,16 @@ struct Open {
     account_id: String,
     keys: Keys,
     vault: Rc<Vault>,
+}
+
+/// A login the user allowed by unlocking for a page.
+struct Expected {
+    client: u64,
+    page: url::Url,
+    keep: Keep,
+    /// With the master password, so a protected one too.
+    master: bool,
+    since: Instant,
 }
 
 #[derive(Default)]
@@ -70,6 +86,9 @@ pub struct State {
     allowed: RefCell<HashSet<String>>,
     /// The login allowed last, and when.
     just_allowed: RefCell<Option<(String, Instant)>>,
+    /// Logins a browser may have for a while, with "Every time".
+    grants: RefCell<Grants>,
+    expected: RefCell<Option<Expected>>,
     /// A dialog is asking about a login. One at a time: a program after the
     /// whole vault gets refusals, not a pile of dialogs.
     asking: Cell<bool>,
@@ -274,6 +293,8 @@ pub fn forget(ui: &Ui) {
     state.reprompt_passed.replace(None);
     state.allowed.borrow_mut().clear();
     state.just_allowed.replace(None);
+    state.grants.borrow_mut().clear();
+    state.expected.replace(None);
     state.waiting.take();
     if let Some(timer) = state.timer.take() {
         timer.remove();
@@ -380,7 +401,7 @@ fn on_request(ui: &Rc<Ui>, client: &Client, message: &Message, reply: Reply) {
             ui.lock();
             return reply.ok(&status(ui));
         }
-        "unlock" => return unlock(ui, client, reply),
+        "unlock" => return unlock(ui, client, message, reply),
         "generate" => {
             use crate::generator::{self, Kind};
             let options = settings::get().generator;
@@ -407,7 +428,9 @@ fn on_request(ui: &Rc<Ui>, client: &Client, message: &Message, reply: Reply) {
     }
 }
 
-fn unlock(ui: &Rc<Ui>, client: &Client, reply: Reply) {
+/// Unlock. For a page, that allows one of its logins too, so picking it
+/// doesn't ask again.
+fn unlock(ui: &Rc<Ui>, client: &Client, message: &Message, reply: Reply) {
     if is_unlocked(ui) {
         return reply.ok(&status(ui));
     }
@@ -419,9 +442,73 @@ fn unlock(ui: &Rc<Ui>, client: &Client, reply: Reply) {
         .waiting
         .borrow_mut()
         .push((Instant::now(), reply));
-    let why = format!("{} wants to use your logins", client.browser);
-    if !super::agent::request_unlock(ui, askpass(), account, &why) {
+    let page = page(message).and_then(|page| Some((page.host_str()?.to_string(), page)));
+    let reason = match page {
+        Some((host, page)) => Reason {
+            why: format!("{} wants to use a login for {host}", client.browser),
+            allows: For::Login(client.id, page),
+            keep: offer_to_last(client, &format!("the login for {host}")),
+            master: false,
+        },
+        None => Reason {
+            why: format!("{} wants to see your logins", client.browser),
+            allows: For::Unlock,
+            keep: None,
+            master: false,
+        },
+    };
+    if !super::agent::request_unlock(ui, askpass(), account, reason) {
         refuse_waiting(ui);
+    }
+}
+
+/// The user unlocked for `page`: one of its logins may go without asking.
+pub(super) fn expect(ui: &Ui, client: u64, page: url::Url, keep: Keep, master: bool) {
+    ui.browser.expected.replace(Some(Expected {
+        client,
+        page,
+        keep,
+        master,
+        since: Instant::now(),
+    }));
+}
+
+/// Take what the unlock allowed, if `item` is a login it was for.
+fn take_expected(ui: &Ui, client: &Client, item: &Item) -> Option<Expected> {
+    let vault = ui.browser.open.borrow().as_ref()?.vault.clone();
+    let mut expected = ui.browser.expected.borrow_mut();
+    expected
+        .take_if(|e| {
+            let fit = matching::fit(item, &e.page, &vault.equivalent_domains);
+            e.client == client.id && matches!(fit, Fit::Site | Fit::Host)
+        })
+        .filter(|e| e.since.elapsed() < PICK)
+}
+
+/// The offer to let the browser go on using `what` for a while.
+fn offer_to_last(client: &Client, what: &str) -> Option<String> {
+    let known = client.app.is_some() && settings::get().browser_ask == ASK_EVERY_TIME;
+    known.then(|| format!("Let {} use {what} without asking", client.browser))
+}
+
+/// The user allowed a login: remember it as the settings and `keep` say.
+fn record(ui: &Ui, client: &Client, id: String, keep: Keep) {
+    let state = &ui.browser;
+    match settings::get().browser_ask {
+        ASK_ONCE_UNTIL_LOCKED => {
+            state.allowed.borrow_mut().insert(id);
+        }
+        ASK_ONCE_REMEMBERED => {
+            if let Some(account) = target_account(ui) {
+                Allowed::Browser.add(&account, &id);
+            }
+        }
+        _ => {
+            if let Some(app) = &client.app {
+                state.grants.borrow_mut().add(app, &id, keep);
+            }
+            state.just_allowed.replace(Some((id, Instant::now())));
+        }
     }
 }
 
@@ -497,7 +584,7 @@ fn fill(ui: &Rc<Ui>, client: &Client, vault: &Vault, message: &Message, reply: R
     );
     let weak = Rc::downgrade(ui);
     let item = item.clone();
-    approved(ui, &item.clone(), why, reply, move |reply| {
+    approved(ui, client, &item.clone(), why, reply, move |reply| {
         let Some(ui) = weak.upgrade() else { return };
         if let Some(site) = matching::site(&page) {
             let mut last = ui.browser.last_used.borrow_mut();
@@ -575,7 +662,7 @@ fn copy(ui: &Rc<Ui>, client: &Client, vault: &Vault, message: &Message, reply: R
         "{} wants to copy the {what} of the login “{}”",
         client.browser, item.name
     );
-    approved(ui, item, why, reply, put);
+    approved(ui, client, item, why, reply, put);
 }
 
 /// Clears [`State::asking`] when the dialog is answered or closed.
@@ -593,14 +680,25 @@ impl Drop for Asking {
 /// a login. A protected one asks for the master password instead.
 fn approved(
     ui: &Rc<Ui>,
+    client: &Client,
     item: &Item,
     why: String,
     reply: Reply,
     then: impl FnOnce(Reply) + 'static,
 ) {
     let state = &ui.browser;
+    let expected = take_expected(ui, client, item);
     if item.reprompt {
+        if expected.is_some_and(|e| e.master) {
+            state
+                .reprompt_passed
+                .replace(Some((item.id.clone(), Instant::now())));
+        }
         return guarded(ui, item, why, move || then(reply));
+    }
+    if let Some(expected) = expected {
+        record(ui, client, item.id.clone(), expected.keep);
+        return then(reply);
     }
     let ask = settings::get().browser_ask;
     let recent = |at: &Instant| at.elapsed() < SAME_FILL;
@@ -611,7 +709,8 @@ fn approved(
             target_account(ui).is_some_and(|a| Allowed::Browser.load(&a).contains(&item.id))
         }
         _ => {
-            matches!(&*state.just_allowed.borrow(), Some((id, at)) if *id == item.id && recent(at))
+            state.grants.borrow().covers(client.app.as_ref(), &item.id)
+                || matches!(&*state.just_allowed.borrow(), Some((id, at)) if *id == item.id && recent(at))
         }
     };
     if allowed {
@@ -626,38 +725,25 @@ fn approved(
         ASK_ONCE_REMEMBERED => " Vord will remember this login and won't ask again.",
         _ => "",
     };
+    let question = Question {
+        prompt: "Use login?".into(),
+        reason: format!("{why}.{suffix}"),
+        action: None,
+        keep: offer_to_last(client, &format!("“{}”", item.name)),
+    };
     let weak = Rc::downgrade(ui);
-    let id = item.id.clone();
+    let (id, client) = (item.id.clone(), client.clone());
     let since = Instant::now();
-    let allow = Box::new(move || {
+    let allow = Box::new(move |keep| {
         drop(asking);
         // The extension has given up on an answer this late.
         let Some(ui) = weak.upgrade().filter(|_| since.elapsed() < WAIT) else {
             return;
         };
-        let state = &ui.browser;
-        match ask {
-            ASK_ONCE_UNTIL_LOCKED => {
-                state.allowed.borrow_mut().insert(id);
-            }
-            ASK_ONCE_REMEMBERED => {
-                if let Some(account) = target_account(&ui) {
-                    Allowed::Browser.add(&account, &id);
-                }
-            }
-            _ => {
-                state.just_allowed.replace(Some((id, Instant::now())));
-            }
-        }
+        record(&ui, &client, id, keep);
         then(reply);
     });
-    super::agent::confirm(
-        ui,
-        askpass(),
-        "Use login?",
-        format!("{why}.{suffix}"),
-        allow,
-    );
+    super::agent::confirm(ui, askpass(), question, allow);
 }
 
 /// Run `then`, after the master password for an item that asks for it.
