@@ -9,6 +9,7 @@ mod crypto;
 mod edit;
 mod export;
 mod generator;
+mod grants;
 mod icons;
 mod live;
 mod matching;

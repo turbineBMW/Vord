@@ -170,6 +170,8 @@ pub struct Client {
     pub id: u64,
     /// "Chromium", for prompts.
     pub browser: String,
+    /// The browser, for approvals that last.
+    pub app: Option<socket::App>,
     out: mpsc::Sender<Frame>,
     stream: Arc<UnixStream>,
 }
@@ -240,7 +242,7 @@ pub fn serve(tell: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<Se
             return Ok(());
         }
         let browser = socket::parent_name(pid).map_or_else(|| "The browser".into(), capitalized);
-        handle(stream, browser, &tell)
+        handle(stream, browser, socket::parent_app(pid), &tell)
     })
 }
 
@@ -272,12 +274,18 @@ fn capitalized(name: String) -> String {
         .unwrap_or_default()
 }
 
-fn handle(mut stream: UnixStream, browser: String, tell: &dyn Fn(Event)) -> std::io::Result<()> {
+fn handle(
+    mut stream: UnixStream,
+    browser: String,
+    app: Option<socket::App>,
+    tell: &dyn Fn(Event),
+) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let (out, queue) = mpsc::channel::<Frame>();
     let client = Client {
         id: COUNT.fetch_add(1, Ordering::Relaxed),
         browser,
+        app,
         out,
         stream: Arc::new(stream.try_clone()?),
     };
@@ -410,7 +418,7 @@ mod tests {
     fn answers_carry_the_id_and_a_dropped_reply_says_cancelled() {
         let (mut browser, server) = UnixStream::pair().unwrap();
         let thread = std::thread::spawn(move || {
-            handle(server, "Chromium".into(), &|event| match event {
+            handle(server, "Chromium".into(), None, &|event| match event {
                 Event::Connected(client) => client.push(&json!({ "event": "state" })),
                 Event::Request(_, message, reply) if message.kind == "status" => {
                     reply.ok(&json!({ "state": "locked" }));

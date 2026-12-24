@@ -132,7 +132,8 @@ async function start() {
   }
   if (status.state !== "unlocked") {
     return message("Vord Is Locked", status.account, "Unlock", async () => {
-      await ask("unlock");
+      // Unlocking for this page allows one of its logins too.
+      await ask("unlock", { url: tab?.url ?? "" });
       await start();
     });
   }

@@ -328,7 +328,10 @@ impl Ui {
     /// Whether the window's vault, or one the SSH agent or the browser is
     /// pinned to, is unlocked.
     pub fn any_unlocked(&self) -> bool {
-        self.is_unlocked() || agent::is_unlocked(self) || browser::is_unlocked(self)
+        self.is_unlocked()
+            || agent::is_unlocked(self)
+            || agent::is_holding(self)
+            || browser::is_unlocked(self)
     }
 
     pub fn sync_unlocked_flag(&self) {
@@ -1001,10 +1004,16 @@ impl Ui {
 
     /// Lock the window's vault, and what the SSH agent and the browser hold.
     pub fn lock(self: &Rc<Self>) {
+        self.lock_all(false);
+    }
+
+    /// `idle`: only because Vord was left alone, so an SSH key the user
+    /// allowed for a time stays until it's up.
+    fn lock_all(self: &Rc<Self>, idle: bool) {
         if !self.any_unlocked() {
             return;
         }
-        agent::locked(self);
+        agent::locked(self, idle);
         browser::locked(self);
         self.lock_ui();
         if let Some(timer) = self.lock_timer.take() {
@@ -2491,7 +2500,7 @@ impl Ui {
                     if let Some(ui) = weak.upgrade() {
                         ui.lock_timer.take();
                         log::info!("locking after {minutes} minute(s) in the background");
-                        ui.lock();
+                        ui.lock_all(true);
                     }
                 },
             );

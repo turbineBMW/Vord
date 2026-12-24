@@ -210,7 +210,7 @@ async function fillByShortcut(tab) {
   if (!isWeb(tab?.url)) return;
   try {
     const status = await ask("status");
-    if (status.state !== "unlocked") await ask("unlock");
+    if (status.state !== "unlocked") await ask("unlock", { url: tab.url });
     // It may have taken a while, and the tab may be elsewhere now.
     tab = await chrome.tabs.get(tab.id);
     const { items, last } = await ask("logins", { url: tab.url });

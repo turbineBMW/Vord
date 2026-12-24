@@ -81,7 +81,13 @@ Omarchy theme live.
   outside a shell): on Omarchy, the shell's fullscreen password dialog,
   with a reason such as "ssh, from git wants to sign with the SSH key
   “GitHub”". Vord's window stays hidden. Cancelling refuses, and Vord
-  doesn't ask again for 30 seconds.
+  doesn't ask again for 30 seconds. While locked, one dialog does both:
+  the PIN or password unlocks and allows the request it names.
+- Approvals for a while: when Vord asks every time, a dialog that supports
+  it (Omarchy's askpass plugin) offers to let that program go on using that
+  key or login for 5 minutes, 15 minutes, an hour, or until locked. Other
+  programs and keys still ask, as do items with master-password re-prompt
+  and requests forwarded from a remote host.
 - A browser extension for Chromium and its relatives, off until you turn it
   on in Preferences: it fills this site's login (Ctrl+Shift+L, or from its
   button), copies usernames, passwords and codes, searches, makes new
@@ -200,7 +206,10 @@ Vord follows the Bitwarden client protocol and does all decryption locally:
   KDF slows them down.
 - The SSH agent's socket is in `$XDG_RUNTIME_DIR/vord` (mode 0700) and
   refuses other users' processes. A private key is decrypted for one
-  signature at a time. The keys' public halves and names stay in memory
+  signature at a time. Locking ends every approval, with one exception:
+  when Vord locks only because it was idle, an SSH key you allowed a program
+  for a set time stays in memory, alone, until that time is up. Ctrl+L, the
+  screen lock and sleep end that too. The keys' public halves and names stay in memory
   after locking, so `ssh` can still offer one; logging out forgets them.
 - The browser extension keeps no vault, key or session. The browser runs
   `vord` as its native messaging host, which passes messages to a socket in

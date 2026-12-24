@@ -17,10 +17,18 @@
 //! With "Ask in the password dialog" on, unlock (PIN or master password),
 //! Allow/Deny and master-password re-prompt all go through `$SSH_ASKPASS`
 //! (see `askpass.rs`), and the window stays where it is, hidden or not.
+//!
+//! The dialog that unlocks for a request allows that request too ([`For`]),
+//! and only that one. With "Every time", the approval can be made to last for
+//! that program and key (`grants.rs`). The idle lock leaves a key approved
+//! for a time in [`State::held`] until the time is up; every other lock
+//! drops it.
 
 use super::Ui;
-use crate::agent::{self, Identity, Request};
+use crate::agent::{self, Caller, Identity, Request};
+use crate::askpass::{Keep, Question};
 use crate::crypto::SymmetricKey;
+use crate::grants::Grants;
 use crate::session;
 use crate::settings;
 use crate::store::{self, Account};
@@ -67,11 +75,59 @@ pub struct Listing {
 /// for this long, so a retrying program doesn't bring the dialog straight back.
 const QUIET: Duration = Duration::from_secs(30);
 
+/// After an unlock for the key list, the program has this long to sign with
+/// one of the keys: it still has to connect to its server.
+const NEXT_KEY: Duration = Duration::from_secs(60);
+
+/// What the user allows by unlocking: what the dialog named, nothing else
+/// that happens to be waiting.
+#[derive(Clone)]
+pub(super) enum For {
+    /// Nothing but the unlock.
+    Unlock,
+    /// The request to sign with this number.
+    Signing(u64),
+    /// One signature by this process, which wanted the list: which key it
+    /// will be isn't known yet.
+    NextKey(i32),
+    /// One login for this page, for this connection of the browser's.
+    Login(u64, url::Url),
+}
+
+/// Why an account has to be unlocked.
+#[derive(Clone)]
+pub(super) struct Reason {
+    pub why: String,
+    pub allows: For,
+    /// The offer to let the approval last (see [`Question::keep`]).
+    pub keep: Option<String>,
+    /// Ask for the master password even when the PIN would do: the item
+    /// wants it anyway.
+    pub master: bool,
+}
+
+/// An unlock dialog's answer, from when it's given until the account opens.
+struct Consent {
+    allows: For,
+    keep: Keep,
+    /// The master password was typed, not the PIN.
+    master: bool,
+}
+
+/// [`For::NextKey`], once unlocked.
+struct NextKey {
+    pid: i32,
+    keep: Keep,
+    master: bool,
+    since: Instant,
+}
+
 /// A request to sign that waits for the vault to be unlocked.
 pub struct Waiting {
+    id: u64,
     since: Instant,
     key: AgentKey,
-    process: String,
+    caller: Caller,
     reply: mpsc::Sender<Zeroizing<String>>,
 }
 
@@ -95,6 +151,15 @@ pub struct State {
     /// Items whose keys may sign without asking, until the vault locks
     /// (`ASK_ONCE_UNTIL_LOCKED`).
     allowed: RefCell<HashSet<String>>,
+    /// Approvals the user gave a program for a while (`ASK_EVERY_TIME`).
+    grants: RefCell<Grants>,
+    /// After the idle lock, the keys whose approvals have time left.
+    held: RefCell<Option<UnlockedKeys>>,
+    /// What the unlock under way allows.
+    consent: RefCell<Option<Consent>>,
+    next_key: RefCell<Option<NextKey>>,
+    /// Numbers the requests in `waiting`.
+    count: Cell<u64>,
     /// Requests to sign that wait for the agent's account to be unlocked.
     waiting: RefCell<Vec<Waiting>>,
     /// Requests for the key list that wait for the first unlock.
@@ -158,6 +223,11 @@ pub fn is_unlocked(ui: &Ui) -> bool {
         .is_some_and(|u| u.account_id == target.id())
 }
 
+/// Whether an idle lock left keys that a program may still use.
+pub fn is_holding(ui: &Ui) -> bool {
+    ui.agent.held.borrow().is_some()
+}
+
 /// Start listening, if the user turned the agent on.
 pub fn start(ui: &Rc<Ui>) {
     remember_env_askpass();
@@ -185,8 +255,19 @@ pub fn start(ui: &Rc<Ui>) {
 
 pub fn stop(ui: &Ui) {
     drop(ui.agent.server.take());
+    end_approvals(ui);
+    ui.sync_unlocked_flag();
     ui.agent.waiting.borrow_mut().clear();
     ui.agent.listing.borrow_mut().clear();
+}
+
+/// Forget every approval that isn't kept on disk.
+fn end_approvals(ui: &Ui) {
+    ui.agent.allowed.borrow_mut().clear();
+    ui.agent.grants.borrow_mut().clear();
+    ui.agent.held.replace(None);
+    ui.agent.consent.replace(None);
+    ui.agent.next_key.replace(None);
 }
 
 /// Extract public identities and decrypted private keys from `vault`.
@@ -225,6 +306,7 @@ fn apply_vault(ui: &Ui, account: &Account, vault: &Vault) {
     ui.agent.account_id.replace(Some(account.id()));
     ui.agent.keys.replace(keys);
     ui.agent.keys_known.set(true);
+    ui.agent.held.replace(None);
     ui.agent.unlocked.replace(Some(UnlockedKeys {
         account_id: account.id(),
         keys: private,
@@ -286,7 +368,7 @@ pub fn forget(ui: &Ui) {
     ui.agent.keys.borrow_mut().clear();
     ui.agent.keys_known.set(false);
     ui.agent.unlocked.replace(None);
-    ui.agent.allowed.borrow_mut().clear();
+    end_approvals(ui);
     ui.agent.waiting.borrow_mut().clear();
     ui.agent.listing.borrow_mut().clear();
     ui.agent.pin_attempts.set(0);
@@ -307,12 +389,42 @@ fn identities(ui: &Ui) -> Vec<Identity> {
 
 /// Locked (Ctrl+L, screen lock, sleep, auto-lock): drop decrypted private
 /// keys and transient per-session approvals, keeping public halves so `ssh`
-/// can still offer a key and prompt to unlock.
-pub fn locked(ui: &Ui) {
+/// can still offer a key and prompt to unlock. When it's only that nobody
+/// used Vord (`idle`), keys approved for a time stay until it's up.
+pub fn locked(ui: &Ui, idle: bool) {
     ui.agent.epoch.set(ui.agent.epoch.get() + 1);
-    ui.agent.unlocked.replace(None);
-    ui.agent.allowed.borrow_mut().clear();
+    let unlocked = ui.agent.unlocked.take();
+    // Locked before, some may be held from then.
+    let mut held = unlocked.or_else(|| ui.agent.held.take());
+    let mut grants = ui.agent.grants.take();
+    end_approvals(ui);
+    if idle {
+        grants.keep_timed();
+        if let Some(held) = &mut held {
+            held.keys.retain(|item, _| grants.covers_item(item));
+        }
+        if let Some(held) = held.filter(|h| !h.keys.is_empty()) {
+            log::info!("ssh agent: {} key(s) stay allowed", held.keys.len());
+            ui.agent.held.replace(Some(held));
+            ui.agent.grants.replace(grants);
+        }
+    }
     ui.sync_unlocked_flag();
+}
+
+/// Some approval's time is up: drop it, and a key held only for it.
+fn expire(ui: &Rc<Ui>) {
+    ui.agent.grants.borrow_mut().expire();
+    let mut held = ui.agent.held.take();
+    if let Some(held) = &mut held {
+        let grants = ui.agent.grants.borrow();
+        held.keys.retain(|item, _| grants.covers_item(item));
+    }
+    ui.agent
+        .held
+        .replace(held.filter(|held| !held.keys.is_empty()));
+    ui.sync_unlocked_flag();
+    ui.update_tray();
 }
 
 /// The window just unlocked its active account: answer what waited for it
@@ -339,13 +451,26 @@ fn answer_waiting(ui: &Rc<Ui>) {
         .into_iter()
         .filter(|w| w.since.elapsed() < agent::WAIT)
     {
-        approve(ui, request.key, request.process, request.reply);
+        let consent = {
+            let consent = ui.agent.consent.borrow();
+            consent
+                .as_ref()
+                .filter(|c| matches!(c.allows, For::Signing(id) if id == request.id))
+                .map(|c| (c.keep, c.master))
+        };
+        match consent {
+            Some((keep, master)) => {
+                record_approval(ui, &request.key, &request.caller, keep);
+                hand_over(ui, request.key, request.caller, request.reply, master);
+            }
+            None => approve(ui, request.key, request.caller, request.reply),
+        }
     }
 }
 
 fn on_request(ui: &Rc<Ui>, request: Request) {
     match request {
-        Request::List { process, reply } => {
+        Request::List { caller, reply } => {
             let target = target_account(ui);
             let unknown = !ui.agent.keys_known.get() && !is_unlocked(ui) && target.is_some();
             if !unknown || quiet(ui) {
@@ -362,15 +487,27 @@ fn on_request(ui: &Rc<Ui>, request: Request) {
                 since: Instant::now(),
                 reply,
             });
-            need_unlock(
-                ui,
-                account,
-                &format!("{process} wants the vault's SSH keys"),
-            );
+            let process = &caller.process;
+            let reason = if caller.forwarded {
+                Reason {
+                    why: format!("{process} wants the names of the vault's SSH keys"),
+                    allows: For::Unlock,
+                    keep: None,
+                    master: false,
+                }
+            } else {
+                Reason {
+                    why: format!("{process} wants to sign with one of the vault's SSH keys"),
+                    allows: For::NextKey(caller.pid),
+                    keep: offer(&caller, "that key"),
+                    master: false,
+                }
+            };
+            request_unlock(ui, askpass(), account, reason);
         }
         Request::Sign {
             blob,
-            process,
+            caller,
             reply,
         } => {
             let Some(key) = ui
@@ -385,21 +522,63 @@ fn on_request(ui: &Rc<Ui>, request: Request) {
                 return;
             };
             if is_unlocked(ui) {
-                approve(ui, key, process, reply);
+                approve(ui, key, caller, reply);
+            } else if let Some(private) = held_key(ui, &key, &caller) {
+                let _ = reply.send(private);
             } else if quiet(ui) {
                 // The unlock was just cancelled: the reply drops, a refusal.
             } else if let Some(account) = target_account(ui) {
-                let why = format!("{process} wants to sign with the SSH key “{}”", key.name);
+                let id = ui.agent.count.get() + 1;
+                ui.agent.count.set(id);
+                let reason = Reason {
+                    why: format!(
+                        "{} wants to sign with the SSH key “{}”",
+                        caller.process, key.name
+                    ),
+                    allows: For::Signing(id),
+                    keep: offer_key(&caller, &key),
+                    master: key.reprompt,
+                };
                 ui.agent.waiting.borrow_mut().push(Waiting {
+                    id,
                     since: Instant::now(),
                     key,
-                    process,
+                    caller,
                     reply,
                 });
-                need_unlock(ui, account, &why);
+                request_unlock(ui, askpass(), account, reason);
             }
         }
     }
+}
+
+/// The offer to let `caller` go on using `what` for a while, when it's asked
+/// about every time and is known well enough.
+fn offer(caller: &Caller, what: &str) -> Option<String> {
+    let app = caller.app.as_ref()?;
+    (settings::get().ssh_agent_ask == ASK_EVERY_TIME)
+        .then(|| format!("Let {} use {what} without asking", app.name))
+}
+
+/// As [`offer`], for one key. A protected one is never used without asking.
+fn offer_key(caller: &Caller, key: &AgentKey) -> Option<String> {
+    (!key.reprompt)
+        .then(|| offer(caller, &format!("“{}”", key.name)))
+        .flatten()
+}
+
+/// The private key an idle lock left for `caller`.
+fn held_key(ui: &Ui, key: &AgentKey, caller: &Caller) -> Option<Zeroizing<String>> {
+    if key.reprompt || !granted(ui, key, caller) {
+        return None;
+    }
+    let held = ui.agent.held.borrow();
+    held.as_ref()?.keys.get(&key.item_id).cloned()
+}
+
+fn granted(ui: &Ui, key: &AgentKey, caller: &Caller) -> bool {
+    let grants = ui.agent.grants.borrow();
+    grants.covers(caller.app.as_ref(), &key.item_id)
 }
 
 /// Whether the unlock dialog was cancelled a moment ago.
@@ -410,31 +589,26 @@ fn quiet(ui: &Ui) -> bool {
         .is_some_and(|until| Instant::now() < until)
 }
 
-/// The agent's account must open before a request can be answered.
-fn need_unlock(ui: &Rc<Ui>, account: Account, why: &str) {
-    request_unlock(ui, askpass(), account, why);
-}
-
 /// Ask for `account` to be unlocked, through `program` or in the window.
 /// False when a dialog is already asking for another account; one asking for
-/// this account will do.
+/// this account will do, but allows only what it was opened for.
 pub(super) fn request_unlock(
     ui: &Rc<Ui>,
     program: Option<PathBuf>,
     account: Account,
-    why: &str,
+    reason: Reason,
 ) -> bool {
     if let Some(asking) = ui.agent.asking.borrow().as_deref() {
         return asking == account.id();
     }
     let is_active = ui.account.borrow().as_ref().map(Account::id) == Some(account.id());
     match program {
-        Some(program) => ask_unlock(ui, program, account, why.to_string(), None),
+        Some(program) => ask_unlock(ui, program, account, reason, None),
         None if is_active => {
-            ui.toast(&format!("Unlock Vord: {why}"));
+            ui.toast(&format!("Unlock Vord: {}", reason.why));
             ui.window.present();
         }
-        None => ask_unlock_in_window(ui, account, why.to_string(), None),
+        None => ask_unlock_in_window(ui, account, reason, None),
     }
     true
 }
@@ -558,26 +732,72 @@ pub(super) fn sync_detached(ui: &Rc<Ui>, account: Account, user_key: SymmetricKe
     });
 }
 
+/// What the unlock dialog's button says.
+fn unlock_label(reason: &Reason) -> &'static str {
+    match reason.allows {
+        For::Unlock => "Unlock",
+        _ => "Unlock and Allow",
+    }
+}
+
+/// The unlock went through (or didn't): what it allows of the requests still
+/// to come. One that was waiting has been answered by now.
+fn settle(ui: &Ui, opened: bool) {
+    // Locked again meanwhile, it's gone.
+    let Some(consent) = ui.agent.consent.take().filter(|_| opened) else {
+        return;
+    };
+    let Consent {
+        allows,
+        keep,
+        master,
+    } = consent;
+    match allows {
+        For::Unlock | For::Signing(_) => {}
+        For::NextKey(pid) => {
+            ui.agent.next_key.replace(Some(NextKey {
+                pid,
+                keep,
+                master,
+                since: Instant::now(),
+            }));
+        }
+        For::Login(client, page) => super::browser::expect(ui, client, page, keep, master),
+    }
+}
+
 /// Ask for the PIN (or, without one, the master password) through askpass
-/// and unlock with it; ask again after a wrong one. Cancelling refuses what
-/// waits and keeps quiet for a while.
-fn ask_unlock(ui: &Rc<Ui>, program: PathBuf, account: Account, why: String, error: Option<String>) {
-    let sealed_pin = ui.pin_seal_for(&account);
+/// and unlock with it, allowing what it's for; ask again after a wrong one.
+/// Cancelling refuses what waits and keeps quiet for a while.
+fn ask_unlock(
+    ui: &Rc<Ui>,
+    program: PathBuf,
+    account: Account,
+    reason: Reason,
+    error: Option<String>,
+) {
+    let sealed_pin = ui.pin_seal_for(&account).filter(|_| !reason.master);
     let pin = sealed_pin.is_some();
     let prompt = if pin {
         "Vord PIN"
     } else {
         "Vord master password"
     };
-    let mut reason = format!("{why}. Unlock Vord ({}) to let it.", account.email);
+    let mut text = format!("{}. Unlock Vord ({}) to let it.", reason.why, account.email);
     if let Some(error) = error {
-        reason = format!("{error} {reason}");
+        text = format!("{error} {text}");
     }
+    let question = Question {
+        prompt: prompt.into(),
+        reason: text,
+        action: Some(unlock_label(&reason).into()),
+        keep: reason.keep.clone(),
+    };
     ui.agent.asking.replace(Some(account.id()));
     let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         let asked = program.clone();
-        let answer = gio::spawn_blocking(move || crate::askpass::secret(&asked, prompt, &reason))
+        let answer = gio::spawn_blocking(move || crate::askpass::secret(&asked, &question))
             .await
             .ok()
             .flatten();
@@ -587,19 +807,25 @@ fn ask_unlock(ui: &Rc<Ui>, program: PathBuf, account: Account, why: String, erro
             ui.agent.asking.replace(None);
             return;
         }
-        let Some(secret) = answer else {
+        let Some((secret, keep)) = answer else {
             ui.agent.asking.replace(None);
             return refuse_waiting(&ui);
         };
+        ui.agent.consent.replace(Some(Consent {
+            allows: reason.allows.clone(),
+            keep,
+            master: !pin,
+        }));
         let weak = Rc::downgrade(&ui);
         let retry_account = account.clone();
         let done = move |result: Result<(), String>| {
             let Some(ui) = weak.upgrade() else { return };
+            settle(&ui, result.is_ok());
             match result {
                 Ok(()) => {
                     ui.agent.asking.replace(None);
                 }
-                Err(message) => ask_unlock(&ui, program, retry_account, why, Some(message)),
+                Err(message) => ask_unlock(&ui, program, retry_account, reason, Some(message)),
             }
         };
         let is_active = ui.account.borrow().as_ref().map(Account::id) == Some(account.id());
@@ -618,8 +844,8 @@ fn ask_unlock(ui: &Rc<Ui>, program: PathBuf, account: Account, why: String, erro
 
 /// Fallback when askpass is off and the account isn't the one
 /// currently shown in the window: ask in a dialog without switching accounts.
-fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, why: String, error: Option<String>) {
-    let sealed_pin = ui.pin_seal_for(&account);
+fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, reason: Reason, error: Option<String>) {
+    let sealed_pin = ui.pin_seal_for(&account).filter(|_| !reason.master);
     let pin = sealed_pin.is_some();
     let entry = gtk::PasswordEntry::builder()
         .show_peek_icon(true)
@@ -640,13 +866,14 @@ fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, why: String, error: Optio
     let dialog = adw::AlertDialog::new(
         Some("Unlock Vord"),
         Some(&format!(
-            "{why}. Enter {}'s {}.",
+            "{}. Enter {}'s {}.",
+            reason.why,
             account.email,
             if pin { "PIN" } else { "master password" }
         )),
     );
     dialog.set_extra_child(Some(&body));
-    dialog.add_responses(&[("cancel", "_Cancel"), ("unlock", "_Unlock")]);
+    dialog.add_responses(&[("cancel", "_Cancel"), ("unlock", unlock_label(&reason))]);
     dialog.set_response_appearance("unlock", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("unlock"));
     dialog.set_close_response("cancel");
@@ -663,7 +890,12 @@ fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, why: String, error: Optio
         entry.set_text("");
         let weak = Rc::downgrade(&ui);
         let retry_account = account.clone();
-        let why = why.clone();
+        let reason = reason.clone();
+        ui.agent.consent.replace(Some(Consent {
+            allows: reason.allows.clone(),
+            keep: Keep::Once,
+            master: !pin,
+        }));
         unlock_detached(
             &ui,
             account.clone(),
@@ -671,11 +903,12 @@ fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, why: String, error: Optio
             sealed_pin.clone(),
             move |result| {
                 let Some(ui) = weak.upgrade() else { return };
+                settle(&ui, result.is_ok());
                 match result {
                     Ok(()) => {
                         ui.agent.asking.replace(None);
                     }
-                    Err(message) => ask_unlock_in_window(&ui, retry_account, why, Some(message)),
+                    Err(message) => ask_unlock_in_window(&ui, retry_account, reason, Some(message)),
                 }
             },
         );
@@ -690,37 +923,58 @@ fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, why: String, error: Optio
 fn refuse_waiting(ui: &Ui) {
     ui.agent.waiting.borrow_mut().clear();
     ui.agent.listing.borrow_mut().clear();
+    ui.agent.consent.replace(None);
     ui.agent.quiet_until.set(Some(Instant::now() + QUIET));
     super::browser::refuse_waiting(ui);
 }
 
 /// Ask (as the settings say) before a key is used.
-fn approve(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Zeroizing<String>>) {
+fn approve(ui: &Rc<Ui>, key: AgentKey, caller: Caller, reply: mpsc::Sender<Zeroizing<String>>) {
     let ask = settings::get().ssh_agent_ask;
-    let remembered = ask == ASK_ONCE_REMEMBERED
-        && target_account(ui).is_some_and(|a| store::Allowed::Ssh.load(&a).contains(&key.item_id));
-    let allowed = ask == ASK_NEVER
-        || (ask == ASK_ONCE_UNTIL_LOCKED && ui.agent.allowed.borrow().contains(&key.item_id))
-        || remembered;
-    if allowed {
-        return hand_over(ui, key, process, reply);
+    let next = ui
+        .agent
+        .next_key
+        .borrow_mut()
+        .take_if(|next| next.pid == caller.pid && !caller.forwarded)
+        .filter(|next| next.since.elapsed() < NEXT_KEY);
+    if let Some(next) = next {
+        record_approval(ui, &key, &caller, next.keep);
+        return hand_over(ui, key, caller, reply, next.master);
+    }
+    let allowed = match ask {
+        ASK_NEVER => true,
+        ASK_ONCE_UNTIL_LOCKED => ui.agent.allowed.borrow().contains(&key.item_id),
+        ASK_ONCE_REMEMBERED => {
+            target_account(ui).is_some_and(|a| store::Allowed::Ssh.load(&a).contains(&key.item_id))
+        }
+        _ => granted(ui, &key, &caller),
+    };
+    // The dialog for a protected key's master password says who wants it,
+    // so it's the question too.
+    if allowed || (key.reprompt && askpass().is_some()) {
+        return hand_over(ui, key, caller, reply, false);
     }
     let suffix = match ask {
         ASK_ONCE_UNTIL_LOCKED => " Vord won't ask again for this key until the vault locks.",
         ASK_ONCE_REMEMBERED => " Vord will remember this key and won't ask again.",
         _ => "",
     };
-    let reason = format!(
-        "{process} wants to sign with the SSH key “{}”.{suffix}",
-        key.name
-    );
+    let question = Question {
+        prompt: "Use SSH key?".into(),
+        reason: format!(
+            "{} wants to sign with the SSH key “{}”.{suffix}",
+            caller.process, key.name
+        ),
+        action: None,
+        keep: offer_key(&caller, &key),
+    };
     let weak = Rc::downgrade(ui);
-    let allow = Box::new(move || {
+    let allow = Box::new(move |keep| {
         let Some(ui) = weak.upgrade() else { return };
-        record_approval(&ui, &key.item_id);
-        hand_over(&ui, key, process, reply);
+        record_approval(&ui, &key, &caller, keep);
+        hand_over(&ui, key, caller, reply, false);
     });
-    confirm(ui, askpass(), "Use SSH key?", reason, allow);
+    confirm(ui, askpass(), question, allow);
 }
 
 /// Ask Allow or Deny, through `program` or in the window, then run `allow`.
@@ -728,9 +982,8 @@ fn approve(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Zero
 pub(super) fn confirm(
     ui: &Rc<Ui>,
     program: Option<PathBuf>,
-    title: &'static str,
-    reason: String,
-    allow: Box<dyn FnOnce()>,
+    question: Question,
+    allow: Box<dyn FnOnce(Keep)>,
 ) {
     let weak = Rc::downgrade(ui);
     // Every lock bumps it, whichever account is open.
@@ -741,17 +994,17 @@ pub(super) fn confirm(
     };
     if let Some(program) = program {
         glib::spawn_future_local(async move {
-            let yes =
-                gio::spawn_blocking(move || crate::askpass::confirm(&program, title, &reason))
-                    .await
-                    .unwrap_or(false);
-            if yes && still_open() {
-                allow();
+            let keep = gio::spawn_blocking(move || crate::askpass::confirm(&program, &question))
+                .await
+                .ok()
+                .flatten();
+            if let Some(keep) = keep.filter(|_| still_open()) {
+                allow(keep);
             }
         });
         return;
     }
-    let dialog = adw::AlertDialog::new(Some(title), Some(&reason));
+    let dialog = adw::AlertDialog::new(Some(&question.prompt), Some(&question.reason));
     dialog.add_responses(&[("deny", "_Deny"), ("allow", "_Allow")]);
     dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("allow"));
@@ -760,21 +1013,33 @@ pub(super) fn confirm(
     let allow = RefCell::new(Some(allow));
     dialog.connect_response(None, move |_, response| {
         if let Some(allow) = allow.take().filter(|_| response == "allow" && still_open()) {
-            allow();
+            allow(Keep::Once);
         }
     });
     ui.window.present();
     ui.present_dialog(&dialog);
 }
 
-fn record_approval(ui: &Ui, item_id: &str) {
+fn record_approval(ui: &Rc<Ui>, key: &AgentKey, caller: &Caller, keep: Keep) {
     match settings::get().ssh_agent_ask {
+        ASK_EVERY_TIME if !key.reprompt => {
+            let Some(app) = &caller.app else { return };
+            ui.agent.grants.borrow_mut().add(app, &key.item_id, keep);
+            if let Keep::For(time) = keep {
+                let weak = Rc::downgrade(ui);
+                glib::timeout_add_local_once(time + Duration::from_millis(100), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        expire(&ui);
+                    }
+                });
+            }
+        }
         ASK_ONCE_UNTIL_LOCKED => {
-            ui.agent.allowed.borrow_mut().insert(item_id.to_string());
+            ui.agent.allowed.borrow_mut().insert(key.item_id.clone());
         }
         ASK_ONCE_REMEMBERED => {
             if let Some(account) = target_account(ui) {
-                store::Allowed::Ssh.add(&account, item_id);
+                store::Allowed::Ssh.add(&account, &key.item_id);
             }
         }
         _ => {}
@@ -782,8 +1047,14 @@ fn record_approval(ui: &Ui, item_id: &str) {
 }
 
 /// Give the connection the private key, after the master password for an
-/// item that asks for it.
-fn hand_over(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Zeroizing<String>>) {
+/// item that asks for it, unless that was just typed (`master`).
+fn hand_over(
+    ui: &Rc<Ui>,
+    key: AgentKey,
+    caller: Caller,
+    reply: mpsc::Sender<Zeroizing<String>>,
+    master: bool,
+) {
     let private = ui
         .agent
         .unlocked
@@ -793,7 +1064,7 @@ fn hand_over(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Ze
     let Some(private) = private else {
         return;
     };
-    if !key.reprompt {
+    if !key.reprompt || master {
         let _ = reply.send(private);
         return;
     }
@@ -802,8 +1073,8 @@ fn hand_over(ui: &Rc<Ui>, key: AgentKey, process: String, reply: mpsc::Sender<Ze
     };
     if let Some(program) = askpass() {
         let why = format!(
-            "{process} wants to sign with the protected SSH key “{}”",
-            key.name
+            "{} wants to sign with the protected SSH key “{}”",
+            caller.process, key.name
         );
         let allow = move || drop(reply.send(private));
         ask_reprompt(ui, program, account, why, Box::new(allow), None);
@@ -838,27 +1109,31 @@ pub(super) fn ask_reprompt(
     allow: Box<dyn FnOnce()>,
     error: Option<String>,
 ) {
-    let mut reason = format!(
+    let mut text = format!(
         "{why}. Re-enter the master password for {} to allow it.",
         account.email
     );
     if let Some(error) = error {
-        reason = format!("{error} {reason}");
+        text = format!("{error} {text}");
     }
+    let question = Question {
+        prompt: "Vord master password".into(),
+        reason: text,
+        action: Some("Allow".into()),
+        keep: None,
+    };
     let epoch = ui.agent.epoch.get();
     let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         let asked = program.clone();
-        let answer = gio::spawn_blocking(move || {
-            crate::askpass::secret(&asked, "Vord master password", &reason)
-        })
-        .await
-        .ok()
-        .flatten();
+        let answer = gio::spawn_blocking(move || crate::askpass::secret(&asked, &question))
+            .await
+            .ok()
+            .flatten();
         let Some(ui) = weak.upgrade().filter(|ui| ui.agent.epoch.get() == epoch) else {
             return;
         };
-        let Some(password) = answer else {
+        let Some((password, _)) = answer else {
             return;
         };
         let check_account = account.clone();

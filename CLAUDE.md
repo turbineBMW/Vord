@@ -33,7 +33,9 @@ src/agent.rs     the SSH agent: socket in $XDG_RUNTIME_DIR/vord, list + sign (RS
                  before signing (every time, once until locked, once remembered via
                  ssh_allowed.json item UUIDs, or never), and waits for an unlock
                  (a list request too, before the first unlock: names aren't cached)
-src/socket.rs    both sockets: listening, stopping, who connected
+src/socket.rs    both sockets: listening, stopping, who connected (`App`: the program an
+                 approval is for; `git`, when git started ssh)
+src/grants.rs    approvals that last (a program, an item, until when), memory only
 src/browser.rs   the browser extension's bridge (`vord` started by the browser with a
                  chrome-extension:// argument relays frames to browser.sock), Vord's end
                  of it, and the native messaging manifests; ui/browser.rs answers: its
@@ -46,7 +48,9 @@ extension/       the extension (MV3, no build step): background.js talks to Vord
 src/askpass.rs   $SSH_ASKPASS (OpenSSH protocol, plus Omarchy's ASKPASS_REASON), with
                  remembered-path and omarchy-askpass fallbacks for XDG autostart: the
                  agent's unlock, Allow/Deny and master-password re-prompt when
-                 ssh_agent_askpass is on
+                 ssh_agent_askpass is on. ASKPASS_ACTION / ASKPASS_KEEP(_LABEL) and the
+                 `keep=` line that comes back are ours; the dialog's end is the
+                 turbinebmw.askpass Omarchy plugin (outside this repo)
 src/autostart.rs Start at login: ~/.config/autostart/<app id>.desktop running
                  `vord --hidden` (the window is built, not shown; run_in_background
                  makes closing it hide it, tray or not)
@@ -126,6 +130,10 @@ tests/two-factor.js  turns on authenticator + email 2FA for it; prints TOTP / em
   its own Ctrl+L (see `ui/generator.rs`). Async results compare the
   epoch before touching state. Anything new that shows decrypted text must be reachable
   from `clear`.
+- **One dialog per request:** an unlock allows what its dialog named (`agent::For`) and
+  nothing else that waits. Only the idle lock (`lock_all(true)`) keeps anything: SSH keys
+  with a timed grant, in `agent::State::held`, which counts as unlocked so the screen
+  lock still ends it.
 - **Workers:** network and KDF run in `gio::spawn_blocking` with owned `Send` data; results
   come back in `glib::spawn_future_local`. Only the main loop touches state and widgets.
 - **List boxes are never changed inside their own selection signals:** handlers defer
