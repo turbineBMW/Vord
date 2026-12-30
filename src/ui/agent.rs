@@ -33,6 +33,7 @@ use crate::session;
 use crate::settings;
 use crate::store::{self, Account};
 use crate::vault::{Keys, Kind, Vault};
+use crate::watch::Stop;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
@@ -629,24 +630,35 @@ fn give(ui: &Rc<Ui>, account: &Account, keys: &Keys, vault: Vault) {
     super::browser::offer(ui, account, keys, &Rc::new(vault));
 }
 
+/// What opens an account.
+enum With {
+    Password(Zeroizing<String>),
+    /// The PIN, and the user key sealed with it.
+    Pin(Zeroizing<String>, String),
+    /// The user key itself, from a touch of the watch.
+    Watch(Zeroizing<Vec<u8>>),
+}
+
 /// Unlock `account` in the background (without touching the window's active
 /// account), then answer what waited for it and refresh from the server.
 fn unlock_detached(
     ui: &Rc<Ui>,
     account: Account,
-    secret: Zeroizing<String>,
-    sealed_pin: Option<String>,
+    with: With,
     done: impl FnOnce(Result<(), String>) + 'static,
 ) {
     let ui = ui.clone();
     let epoch = ui.agent.epoch.get();
     glib::spawn_future_local(async move {
         let unlocking = account.clone();
-        let using_pin = sealed_pin.is_some();
+        let using_password = matches!(with, With::Password(_));
+        let using_pin = matches!(with, With::Pin(..));
+        let using_watch = matches!(with, With::Watch(_));
         let result = gio::spawn_blocking(move || {
-            let user_key = match sealed_pin {
-                Some(sealed) => session::unlock_with_pin(&unlocking, &sealed, &secret)?,
-                None => session::unlock_key(&unlocking, &secret)?,
+            let user_key = match with {
+                With::Pin(pin, sealed) => session::unlock_with_pin(&unlocking, &sealed, &pin)?,
+                With::Password(password) => session::unlock_key(&unlocking, &password)?,
+                With::Watch(key) => session::unlock_with_watch(&unlocking, &key)?,
             };
             Ok::<_, session::Error>(session::open_cached(&unlocking, user_key))
         })
@@ -655,7 +667,7 @@ fn unlock_detached(
         match result {
             Ok((keys, vault)) => {
                 ui.agent.pin_attempts.set(0);
-                if !using_pin && ui.pin_seal_for(&account).is_none() {
+                if using_password && ui.pin_seal_for(&account).is_none() {
                     ui.rearm_pin_for(account.clone(), keys.user.clone());
                 }
                 if ui.agent.epoch.get() == epoch {
@@ -692,7 +704,10 @@ fn unlock_detached(
                 done(Err(message));
             }
             Err(error) => {
-                if using_pin {
+                if using_watch {
+                    log::warn!("background watch unlock failed: {error}");
+                    store::save_watch(&account, None);
+                } else if using_pin {
                     log::warn!("background PIN unlock failed: {error}");
                     ui.drop_pin_seal_for(&account);
                 } else if !matches!(error, session::Error::WrongPassword) {
@@ -731,6 +746,9 @@ pub(super) fn sync_detached(ui: &Rc<Ui>, account: Account, user_key: SymmetricKe
         }
     });
 }
+
+/// Added to a dialog a touch can answer.
+const TOUCH: &str = " Or touch your watch to the NFC reader.";
 
 /// What the unlock dialog's button says.
 fn unlock_label(reason: &Reason) -> &'static str {
@@ -783,7 +801,14 @@ fn ask_unlock(
     } else {
         "Vord master password"
     };
+    // An item that wants the master password isn't opened by a touch.
+    let touch = store::load_watch(&account)
+        .filter(|_| !reason.master)
+        .and_then(|sealed| Some((crate::watch::program()?, sealed)));
     let mut text = format!("{}. Unlock Vord ({}) to let it.", reason.why, account.email);
+    if touch.is_some() {
+        text.push_str(TOUCH);
+    }
     if let Some(error) = error {
         text = format!("{error} {text}");
     }
@@ -797,24 +822,40 @@ fn ask_unlock(
     let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         let asked = program.clone();
-        let answer = gio::spawn_blocking(move || crate::askpass::secret(&asked, &question))
-            .await
-            .ok()
-            .flatten();
+        let answer = gio::spawn_blocking(move || {
+            let typed = |stop: &Stop| {
+                let (secret, keep) = crate::askpass::secret_until(&asked, &question, stop)?;
+                let with = match sealed_pin {
+                    Some(sealed) => With::Pin(secret, sealed),
+                    None => With::Password(secret),
+                };
+                Some((with, keep))
+            };
+            match touch {
+                Some((program, sealed)) => crate::watch::either(typed, |stop| {
+                    let key = crate::watch::open(&program, &sealed, stop)?;
+                    Some((With::Watch(key), Keep::Once))
+                }),
+                None => typed(&Stop::default()),
+            }
+        })
+        .await
+        .ok()
+        .flatten();
         let Some(ui) = weak.upgrade() else { return };
         if is_open(&ui, &account) {
             // Unlocked in the window meanwhile; that answered what waited.
             ui.agent.asking.replace(None);
             return;
         }
-        let Some((secret, keep)) = answer else {
+        let Some((with, keep)) = answer else {
             ui.agent.asking.replace(None);
             return refuse_waiting(&ui);
         };
         ui.agent.consent.replace(Some(Consent {
             allows: reason.allows.clone(),
             keep,
-            master: !pin,
+            master: matches!(with, With::Password(_)),
         }));
         let weak = Rc::downgrade(&ui);
         let retry_account = account.clone();
@@ -829,15 +870,11 @@ fn ask_unlock(
             }
         };
         let is_active = ui.account.borrow().as_ref().map(Account::id) == Some(account.id());
-        if is_active {
-            let secret = secret.to_string();
-            if pin {
-                ui.unlock_with_pin(secret, done);
-            } else {
-                ui.unlock(secret, done);
-            }
-        } else {
-            unlock_detached(&ui, account, secret, sealed_pin, done);
+        match with {
+            with if !is_active => unlock_detached(&ui, account, with, done),
+            With::Pin(pin, _) => ui.unlock_with_pin(pin.to_string(), done),
+            With::Password(password) => ui.unlock(password.to_string(), done),
+            With::Watch(key) => ui.unlock_with_watch(key, done),
         }
     });
 }
@@ -896,22 +933,20 @@ fn ask_unlock_in_window(ui: &Rc<Ui>, account: Account, reason: Reason, error: Op
             keep: Keep::Once,
             master: !pin,
         }));
-        unlock_detached(
-            &ui,
-            account.clone(),
-            secret,
-            sealed_pin.clone(),
-            move |result| {
-                let Some(ui) = weak.upgrade() else { return };
-                settle(&ui, result.is_ok());
-                match result {
-                    Ok(()) => {
-                        ui.agent.asking.replace(None);
-                    }
-                    Err(message) => ask_unlock_in_window(&ui, retry_account, reason, Some(message)),
+        let with = match sealed_pin.clone() {
+            Some(sealed) => With::Pin(secret, sealed),
+            None => With::Password(secret),
+        };
+        unlock_detached(&ui, account.clone(), with, move |result| {
+            let Some(ui) = weak.upgrade() else { return };
+            settle(&ui, result.is_ok());
+            match result {
+                Ok(()) => {
+                    ui.agent.asking.replace(None);
                 }
-            },
-        );
+                Err(message) => ask_unlock_in_window(&ui, retry_account, reason, Some(message)),
+            }
+        });
     });
     ui.window.present();
     ui.present_dialog(&dialog);
@@ -974,15 +1009,17 @@ fn approve(ui: &Rc<Ui>, key: AgentKey, caller: Caller, reply: mpsc::Sender<Zeroi
         record_approval(&ui, &key, &caller, keep);
         hand_over(&ui, key, caller, reply, false);
     });
-    confirm(ui, askpass(), question, allow);
+    confirm(ui, target_account(ui), askpass(), question, allow);
 }
 
-/// Ask Allow or Deny, through `program` or in the window, then run `allow`.
-/// Denied, or locked meanwhile, it's dropped.
+/// Ask Allow or Deny, through `program` (or a touch of the watch, when that
+/// unlocks `account`) or in the window, then run `allow`. Denied, or locked
+/// meanwhile, it's dropped.
 pub(super) fn confirm(
     ui: &Rc<Ui>,
+    account: Option<Account>,
     program: Option<PathBuf>,
-    question: Question,
+    mut question: Question,
     allow: Box<dyn FnOnce(Keep)>,
 ) {
     let weak = Rc::downgrade(ui);
@@ -993,11 +1030,25 @@ pub(super) fn confirm(
             .is_some_and(|ui| ui.agent.epoch.get() == epoch)
     };
     if let Some(program) = program {
+        let touch = account
+            .and_then(|account| store::load_watch(&account))
+            .and_then(|_| crate::watch::program());
+        if touch.is_some() {
+            question.reason.push_str(TOUCH);
+        }
         glib::spawn_future_local(async move {
-            let keep = gio::spawn_blocking(move || crate::askpass::confirm(&program, &question))
-                .await
-                .ok()
-                .flatten();
+            let keep = gio::spawn_blocking(move || {
+                let dialog = |stop: &Stop| crate::askpass::confirm(&program, &question, stop);
+                match touch {
+                    Some(watch) => crate::watch::either(dialog, |stop| {
+                        crate::watch::allow(&watch, stop).map(|()| Keep::Once)
+                    }),
+                    None => dialog(&Stop::default()),
+                }
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(keep) = keep.filter(|_| still_open()) {
                 allow(keep);
             }

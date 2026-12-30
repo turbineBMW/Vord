@@ -150,6 +150,9 @@ pub fn show(ui: &Rc<Ui>) {
     page.add(&security);
     if ui.is_unlocked() {
         page.add(&pin_group(ui, &dialog));
+        if let Some(program) = crate::watch::program() {
+            page.add(&watch_group(ui, program));
+        }
     }
     page.add(&background_group(ui, &current));
     page.add(&tray_group(ui, &current));
@@ -667,6 +670,65 @@ fn pin_group(ui: &Rc<Ui>, prefs: &adw::PreferencesDialog) -> adw::PreferencesGro
             ui.keep_pin(row.is_active());
         }
     });
+    group
+}
+
+/// Unlock with a touch of the watch: turning it on seals the user key to it.
+fn watch_group(ui: &Rc<Ui>, program: std::path::PathBuf) -> adw::PreferencesGroup {
+    let active = ui
+        .account
+        .borrow()
+        .as_ref()
+        .is_some_and(|account| crate::store::load_watch(account).is_some());
+    let group = adw::PreferencesGroup::builder().title("Watch").build();
+    let row = adw::SwitchRow::builder()
+        .title("Unlock with a touch")
+        .subtitle("Touch your unlocked watch to the NFC reader to unlock Vord or allow what it asks. Works after a restart too.")
+        .active(active)
+        .build();
+    group.add(&row);
+    // Set while the switch is moved back from code.
+    let quiet = Rc::new(std::cell::Cell::new(false));
+    let weak = Rc::downgrade(ui);
+    row.connect_active_notify(move |row| {
+        let Some(ui) = weak.upgrade().filter(|_| !quiet.get()) else {
+            return;
+        };
+        let (weak, back, quiet, on) = (
+            weak.clone(),
+            row.downgrade(),
+            quiet.clone(),
+            row.is_active(),
+        );
+        ui.set_watch(on, move |ok| {
+            let (Some(ui), Some(row)) = (weak.upgrade(), back.upgrade()) else {
+                return;
+            };
+            if ok {
+                ui.toast(if on {
+                    "Watch unlock is on"
+                } else {
+                    "Watch unlock is off"
+                });
+                return;
+            }
+            quiet.set(true);
+            row.set_active(false);
+            quiet.set(false);
+            ui.toast("No paired watch. Run “watch-bump pair” first.");
+        });
+    });
+    if !active {
+        // Asking the program would hold the dialog up, so it can come later.
+        let row = row.downgrade();
+        gtk::glib::spawn_future_local(async move {
+            let paired = gtk::gio::spawn_blocking(move || crate::watch::paired(&program)).await;
+            if let Some(row) = row.upgrade().filter(|_| !paired.unwrap_or(false)) {
+                row.set_sensitive(false);
+                row.set_subtitle("Pair a watch first: run “watch-bump pair” in a terminal.");
+            }
+        });
+    }
     group
 }
 

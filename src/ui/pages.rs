@@ -512,6 +512,8 @@ pub struct UnlockPage {
     pin: adw::PasswordEntryRow,
     /// Between the PIN and the master password.
     switch: gtk::Button,
+    /// Says that a touch of the watch unlocks too.
+    watch: gtk::Label,
     /// Whether the PIN is asked for (it can be, and the user hasn't
     /// switched to the master password).
     pin_mode: std::cell::Cell<bool>,
@@ -567,6 +569,14 @@ impl UnlockPage {
             .halign(gtk::Align::Center)
             .margin_top(12)
             .build();
+        let watch = gtk::Label::builder()
+            .label("Or touch your watch to the NFC reader.")
+            .css_classes(["dim-label", "caption"])
+            .wrap(true)
+            .margin_top(12)
+            .visible(false)
+            .build();
+        column.append(&watch);
         column.append(&switch);
         column.append(&accounts);
         column.append(&logout);
@@ -577,6 +587,7 @@ impl UnlockPage {
             password,
             pin,
             switch,
+            watch,
             pin_mode: std::cell::Cell::new(false),
             button,
             spinner,
@@ -621,6 +632,10 @@ impl UnlockPage {
     pub fn set_pin_available(&self, available: bool) {
         self.switch.set_visible(available);
         self.show_mode(available);
+    }
+
+    pub fn set_watch_available(&self, available: bool) {
+        self.watch.set_visible(available);
     }
 
     fn show_mode(&self, pin: bool) {

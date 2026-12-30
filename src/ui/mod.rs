@@ -115,6 +115,8 @@ pub struct Ui {
     /// Other accounts' PIN seals, kept in memory while another account is
     /// in use, so switching back still opens with the PIN.
     pin_stash: RefCell<std::collections::HashMap<String, String>>,
+    /// Waiting for a touch of the watch while the unlock page is in front.
+    touch: RefCell<Option<crate::watch::Stop>>,
     /// The tray icon, while it's shown.
     tray: RefCell<Option<ksni::blocking::Handle<crate::tray::Tray>>>,
     /// Secrets Manager's lists as last fetched (encrypted, in memory
@@ -184,6 +186,7 @@ pub fn build(app: &adw::Application, show: bool) -> Rc<Ui> {
         browser: browser::State::default(),
         tray: RefCell::new(None),
         pin_stash: RefCell::new(Default::default()),
+        touch: RefCell::new(None),
         secrets_raw: RefCell::new(None),
         loading_secrets: Cell::new(false),
     });
@@ -487,6 +490,9 @@ impl Ui {
         browser::account_changed(self);
         self.refresh_accounts();
         self.show_page("unlock");
+        // The page may have been up already, for the other account.
+        self.stop_touch();
+        self.await_touch();
     }
 
     fn switch_account(self: &Rc<Self>, id: &str) {
@@ -734,6 +740,116 @@ impl Ui {
                     done(Err(error.to_string()));
                 }
             }
+        });
+    }
+
+    fn stop_touch(&self) {
+        if let Some(stop) = self.touch.take() {
+            stop.stop();
+        }
+    }
+
+    /// Wait for a touch of the watch while the unlock page is in front, and
+    /// only then, so a touch never opens a vault nobody is looking at.
+    fn await_touch(self: &Rc<Self>) {
+        let on_page = self.stack.visible_child_name().as_deref() == Some("unlock");
+        let ready = self.account.borrow().clone().and_then(|account| {
+            let sealed = store::load_watch(&account)?;
+            Some((account, sealed, crate::watch::program()?))
+        });
+        self.unlock.set_watch_available(ready.is_some());
+        let Some((account, sealed, program)) =
+            ready.filter(|_| on_page && self.window.is_active() && !self.is_unlocked())
+        else {
+            return self.stop_touch();
+        };
+        if self.touch.borrow().is_some() {
+            return;
+        }
+        let stop = crate::watch::Stop::default();
+        self.touch.replace(Some(stop.clone()));
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let waiting = stop.clone();
+            let key =
+                gio::spawn_blocking(move || crate::watch::open(&program, &sealed, &waiting)).await;
+            let Some(ui) = weak.upgrade() else { return };
+            // Stopped or replaced meanwhile, this touch isn't for the page any more.
+            if !ui.touch.borrow().as_ref().is_some_and(|now| now.is(&stop)) {
+                return;
+            }
+            ui.touch.take();
+            let same = ui.account.borrow().as_ref().map(Account::id) == Some(account.id());
+            if let Some(key) = key.ok().flatten().filter(|_| same && !ui.is_unlocked()) {
+                ui.unlock_with_watch(key, |_| {});
+            }
+        });
+    }
+
+    /// Unlock with the key a touch gave back; `done` as for [`Ui::unlock`].
+    fn unlock_with_watch(
+        self: &Rc<Self>,
+        key: zeroize::Zeroizing<Vec<u8>>,
+        done: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        let Some(account) = self.account.borrow().clone() else {
+            return done(Err("No account.".into()));
+        };
+        self.unlock.set_busy(true);
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let opening = account.clone();
+            let result = gio::spawn_blocking(move || {
+                let user_key = session::unlock_with_watch(&opening, &key)?;
+                Ok::<_, session::Error>(session::open_cached(&opening, user_key))
+            })
+            .await
+            .unwrap_or_else(|_| Err(session::Error::Other("Unlocking crashed.".into())));
+            ui.unlock.set_busy(false);
+            match result {
+                Ok((keys, vault)) => {
+                    ui.unlock.clear_password();
+                    ui.opened(keys, vault);
+                    done(Ok(()));
+                }
+                Err(error) => {
+                    log::warn!("watch unlock failed: {error}");
+                    store::save_watch(&account, None);
+                    ui.await_touch();
+                    ui.unlock.fail(&error.to_string());
+                    done(Err(error.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Let a touch of the watch open the account in use, or stop that.
+    /// `done` hears whether it worked.
+    pub fn set_watch(self: &Rc<Self>, on: bool, done: impl Fn(bool) + 'static) {
+        let Some(account) = self.account.borrow().clone() else {
+            return done(false);
+        };
+        if !on {
+            store::save_watch(&account, None);
+            self.unlock.set_watch_available(false);
+            return done(true);
+        }
+        let user_key = self.session.borrow().as_ref().map(|s| s.keys.user.clone());
+        let (Some(user_key), Some(program)) = (user_key, crate::watch::program()) else {
+            return done(false);
+        };
+        let epoch = self.epoch.get();
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let sealed = gio::spawn_blocking(move || crate::watch::seal(&program, &user_key))
+                .await
+                .ok()
+                .flatten()
+                .filter(|_| ui.epoch.get() == epoch);
+            if let Some(sealed) = &sealed {
+                store::save_watch(&account, Some(sealed));
+            }
+            done(sealed.is_some());
         });
     }
 
@@ -2476,6 +2592,13 @@ impl Ui {
         self.window.connect_is_active_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.arm_lock_timer();
+                ui.await_touch();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.stack.connect_visible_child_name_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.await_touch();
             }
         });
     }

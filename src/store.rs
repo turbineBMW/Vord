@@ -378,6 +378,36 @@ pub fn save_pin(account: &Account, state: &PinState) {
     }
 }
 
+/// The user key sealed to the user's watch (see `watch`), while unlocking
+/// with a touch is on.
+pub fn load_watch(account: &Account) -> Option<String> {
+    let bytes = fs::read(account.dir().join("watch.json")).ok()?;
+    let state: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(state["sealed"].as_str()?.to_string())
+}
+
+/// Keep `sealed`, or with `None` turn unlocking with a touch off.
+pub fn save_watch(account: &Account, sealed: Option<&str>) {
+    if !account.exists() {
+        return;
+    }
+    let path = account.dir().join("watch.json");
+    let result = match sealed {
+        Some(sealed) => write_private(
+            &path,
+            &serde_json::to_vec_pretty(&serde_json::json!({ "sealed": sealed }))
+                .expect("serialisable"),
+        ),
+        None => match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    };
+    if let Err(error) = result {
+        log::error!("could not save {}: {error}", path.display());
+    }
+}
+
 /// What the user allowed for good, by item id. Only cipher UUIDs (already
 /// plaintext in `vault.json`), never decrypted names or keys.
 #[derive(Clone, Copy)]
