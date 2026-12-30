@@ -83,6 +83,11 @@ Omarchy theme live.
   “GitHub”". Vord's window stays hidden. Cancelling refuses, and Vord
   doesn't ask again for 30 seconds. While locked, one dialog does both:
   the PIN or password unlocks and allows the request it names.
+- Unlock with a touch of your watch (Preferences → Watch), where a
+  `watch-bump` program and a paired watch are set up: touching the NFC
+  reader answers the password dialog's unlock and Allow questions, and
+  Vord's own unlock page. The vault's key is sealed so that only the watch
+  can open it. Master-password re-prompts still need the password.
 - Approvals for a while: when Vord asks every time, a dialog that supports
   it ([omarchy-askpass](https://github.com/turbineBMW/omarchy-askpass), the
   one to use on Omarchy) offers to let that program go on using that
