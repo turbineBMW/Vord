@@ -743,7 +743,7 @@ fn approved(
         record(&ui, &client, id, keep);
         then(reply);
     });
-    super::agent::confirm(ui, askpass(), question, allow);
+    super::agent::confirm(ui, target_account(ui), askpass(), question, allow);
 }
 
 /// Run `then`, after the master password for an item that asks for it.

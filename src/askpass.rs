@@ -15,6 +15,7 @@
 //!
 //! Every call blocks until the user answers: run them on a worker.
 
+use crate::watch::Stop;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -118,7 +119,16 @@ pub struct Question {
 /// Ask for something to type (a PIN, a password). `None` when cancelled or
 /// the program couldn't run.
 pub fn secret(program: &Path, question: &Question) -> Option<(Zeroizing<String>, Keep)> {
-    let output = run(program, question, false)?;
+    secret_until(program, question, &Stop::default())
+}
+
+/// [`secret`], until it's stopped, which closes the dialog.
+pub fn secret_until(
+    program: &Path,
+    question: &Question,
+    stop: &Stop,
+) -> Option<(Zeroizing<String>, Keep)> {
+    let output = run(program, question, false, stop)?;
     let text = std::str::from_utf8(&output).ok()?;
     let (secret, rest) = text.split_once('\n').unwrap_or((text, ""));
     let secret = Zeroizing::new(secret.trim_end_matches('\r').to_string());
@@ -126,8 +136,8 @@ pub fn secret(program: &Path, question: &Question) -> Option<(Zeroizing<String>,
 }
 
 /// Ask yes or no; `None` is no.
-pub fn confirm(program: &Path, question: &Question) -> Option<Keep> {
-    let output = run(program, question, true)?;
+pub fn confirm(program: &Path, question: &Question, stop: &Stop) -> Option<Keep> {
+    let output = run(program, question, true, stop)?;
     Some(keep(question, std::str::from_utf8(&output).unwrap_or("")))
 }
 
@@ -143,13 +153,16 @@ fn keep(question: &Question, output: &str) -> Keep {
 }
 
 /// Stdout when the program says OK.
-fn run(program: &Path, question: &Question, confirm: bool) -> Option<Zeroizing<Vec<u8>>> {
+fn run(
+    program: &Path,
+    question: &Question,
+    confirm: bool,
+    stop: &Stop,
+) -> Option<Zeroizing<Vec<u8>>> {
     let mut command = Command::new(program);
     command
         .arg(&question.prompt)
         .env("ASKPASS_REASON", &question.reason)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let keep = question.keep.is_some().then_some(KEEP);
     for (name, value) in [
@@ -163,15 +176,7 @@ fn run(program: &Path, question: &Question, confirm: bool) -> Option<Zeroizing<V
             None => command.env_remove(name),
         };
     }
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) => {
-            log::warn!("askpass: could not run {}: {error}", program.display());
-            return None;
-        }
-    };
-    let stdout = Zeroizing::new(output.stdout);
-    output.status.success().then_some(stdout)
+    stop.output(command, b"")
 }
 
 #[cfg(test)]
@@ -212,7 +217,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(dir.path(), r#"[ "$SSH_ASKPASS_PROMPT" = confirm ]"#);
         assert_eq!(
-            confirm(&program, &question("Use SSH key?", "")),
+            confirm(&program, &question("Use SSH key?", ""), &Stop::default()),
             Some(Keep::Once)
         );
         assert!(secret(&program, &question("PIN", "")).is_none());
@@ -233,7 +238,11 @@ mod tests {
         let (pin, keep) = secret(&program, &offer).unwrap();
         assert_eq!((pin.as_str(), keep), ("1234", Keep::UntilLocked));
         // Not offered, so not taken.
-        assert_eq!(confirm(&program, &question("Use?", "")), Some(Keep::Once));
+        let stop = Stop::default();
+        assert_eq!(
+            confirm(&program, &question("Use?", ""), &stop),
+            Some(Keep::Once)
+        );
 
         for (line, keep) in [
             ("keep=300", Keep::For(Duration::from_secs(300))),
@@ -242,7 +251,7 @@ mod tests {
             ("", Keep::Once),
         ] {
             let program = fake(dir.path(), &format!("echo '{line}'"));
-            assert_eq!(confirm(&program, &offer), Some(keep), "{line}");
+            assert_eq!(confirm(&program, &offer, &stop), Some(keep), "{line}");
         }
         // A password that looks like the line is a password.
         let program = fake(dir.path(), "echo keep=300");
@@ -255,7 +264,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(dir.path(), "exit 1");
         assert!(secret(&program, &question("PIN", "")).is_none());
-        assert!(confirm(&program, &question("Use SSH key?", "")).is_none());
+        assert!(confirm(&program, &question("Use SSH key?", ""), &Stop::default()).is_none());
         assert!(secret(&dir.path().join("missing"), &question("PIN", "")).is_none());
     }
 

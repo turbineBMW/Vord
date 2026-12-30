@@ -51,6 +51,10 @@ src/askpass.rs   $SSH_ASKPASS (OpenSSH protocol, plus Omarchy's ASKPASS_REASON),
                  ssh_agent_askpass is on. ASKPASS_ACTION / ASKPASS_KEEP(_LABEL) and the
                  `keep=` line that comes back are ours; the dialog's end is the
                  turbinebmw.askpass Omarchy plugin (~/Projects/omarchy-askpass)
+src/watch.rs     unlock or allow with a touch of a watch on the NFC reader, through
+                 `watch-bump` (~/Projects/watch-unlock); `either` races it against the
+                 askpass dialog; watch.json holds the user key sealed to the watch. A
+                 touch never stands in for a master-password re-prompt
 src/autostart.rs Start at login: ~/.config/autostart/<app id>.desktop running
                  `vord --hidden` (the window is built, not shown; run_in_background
                  makes closing it hide it, tray or not)

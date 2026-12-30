@@ -27,6 +27,7 @@ mod totp;
 mod tray;
 mod ui;
 mod vault;
+mod watch;
 
 use adw::prelude::*;
 use std::io::BufRead;

@@ -104,12 +104,22 @@ pub fn unlock_with_pin(account: &Account, sealed: &str, pin: &str) -> Result<Sym
             CryptoError::Mac | CryptoError::Decrypt => Error::WrongPin,
             other => Error::Crypto(other),
         })?;
-    let user_key = SymmetricKey::from_bytes(&bytes)?;
+    fitting_key(account, &bytes, "PIN")
+}
+
+/// The user key the watch gave back, refused like a PIN's when it no longer
+/// fits the account.
+pub fn unlock_with_watch(account: &Account, bytes: &[u8]) -> Result<SymmetricKey, Error> {
+    fitting_key(account, bytes, "watch")
+}
+
+fn fitting_key(account: &Account, bytes: &[u8], from: &str) -> Result<SymmetricKey, Error> {
+    let user_key = SymmetricKey::from_bytes(bytes)?;
     if let Some(private) = &account.private_key {
         if private.parse::<EncString>()?.decrypt(&user_key).is_err() {
-            return Err(Error::Other(
-                "The PIN no longer opens this vault. Unlock with the master password.".into(),
-            ));
+            return Err(Error::Other(format!(
+                "The {from} no longer opens this vault. Unlock with the master password."
+            )));
         }
     }
     Ok(user_key)
