@@ -16,6 +16,9 @@
 //!   and, only if the user chose to keep PIN unlock across restarts, the
 //!   user key sealed with a key made from the PIN.
 //!
+//! - `certs/<host>.pem`: a client certificate, for a server that asks for
+//!   one (see `certs`).
+//!
 //! Nothing decrypted is ever written. This is what the official desktop app
 //! keeps too, and it is what lets Vord unlock without the network.
 
@@ -66,7 +69,7 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".vord"))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)

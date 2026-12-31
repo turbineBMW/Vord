@@ -152,7 +152,10 @@ pub fn listen(
             .parse()
             .expect("ASCII"),
     );
-    let (mut socket, _) = tungstenite::client_tls_with_config(request, stream, None, None)
+    let connector = crate::certs::tls(&url)
+        .transpose()?
+        .map(tungstenite::Connector::Rustls);
+    let (mut socket, _) = tungstenite::client_tls_with_config(request, stream, None, connector)
         .map_err(|e| match e {
             tungstenite::HandshakeError::Failure(error) => error.to_string(),
             tungstenite::HandshakeError::Interrupted(_) => "the hub didn't answer".into(),

@@ -35,6 +35,9 @@ rand = "0.8"
 # Live sync: the notifications hub is SignalR over a websocket, in MessagePack.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
 rmpv = "1"
+# Client certificates, for the websocket: the same rustls reqwest and tungstenite use.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "rsa", "p256", "p384", "p521", "rand_core", "std", "alloc"] }
 ssh-encoding = { version = "0.2", features = ["alloc"] }
 # The tray icon: a StatusNotifierItem on the session bus, on a thread of its own.

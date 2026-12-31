@@ -3074,6 +3074,8 @@ dependencies = [
  "reqwest",
  "rmpv",
  "rsa",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1 0.10.7",

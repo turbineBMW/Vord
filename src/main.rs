@@ -4,6 +4,7 @@ mod api;
 mod askpass;
 mod autostart;
 mod browser;
+mod certs;
 mod clipboard;
 mod crypto;
 mod edit;
@@ -46,12 +47,13 @@ fn main() -> anyhow::Result<()> {
         Some("generate") => cli_generate(&args[2..]),
         Some("export") => cli_export(&args[2..]),
         Some("accounts") => cli_accounts(&args[2..]),
+        Some("certificate") => cli_certificate(&args[2..]),
         Some("--hidden") => {
             run_app(true);
             Ok(())
         }
         Some("--help" | "-h" | "help") => {
-            println!("Vord {}: a Bitwarden / Vaultwarden vault for the desktop.\n\n  vord                     open the app\n  vord --hidden            start without a window (Start at login uses this)\n  vord login SERVER EMAIL [--method authenticator|email|yubikey] [--remember]\n                           log in (master password, then any code, on stdin)\n  vord list                unlock, sync and list items (master password on stdin)\n  vord generate [password|passphrase|username]\n                           make one with the generator's saved options\n  vord accounts [EMAIL]     list the accounts kept, or switch to one\n  vord export json|csv|encrypted_json|password_json FILE\n                           unlock, sync and export (master password, then any\n                           file password, on stdin)", env!("CARGO_PKG_VERSION"));
+            println!("Vord {}: a Bitwarden / Vaultwarden vault for the desktop.\n\n  vord                     open the app\n  vord --hidden            start without a window (Start at login uses this)\n  vord login SERVER EMAIL [--method authenticator|email|yubikey] [--remember]\n                           log in (master password, then any code, on stdin)\n  vord list                unlock, sync and list items (master password on stdin)\n  vord generate [password|passphrase|username]\n                           make one with the generator's saved options\n  vord accounts [EMAIL]     list the accounts kept, or switch to one\n  vord certificate SERVER [FILE | --remove]\n                           the client certificate for a server that asks for one\n                           (PEM: certificate and private key)\n  vord export json|csv|encrypted_json|password_json FILE\n                           unlock, sync and export (master password, then any\n                           file password, on stdin)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => {
@@ -223,6 +225,25 @@ fn cli_generate(args: &[String]) -> anyhow::Result<()> {
         }
     };
     println!("{value}");
+    Ok(())
+}
+
+/// `vord certificate SERVER [FILE | --remove]`: say whether the server has a
+/// client certificate, or change it.
+fn cli_certificate(args: &[String]) -> anyhow::Result<()> {
+    let (server, change) = match args {
+        [server] => (server, None),
+        [server, change] => (server, Some(change.as_str())),
+        _ => anyhow::bail!("usage: vord certificate SERVER [FILE | --remove]"),
+    };
+    let server = api::normalize_server(server).map_err(anyhow::Error::msg)?;
+    match change {
+        Some("--remove") => certs::remove(&server).map_err(anyhow::Error::msg)?,
+        Some(file) => certs::add(&server, file.as_ref()).map_err(anyhow::Error::msg)?,
+        None => {}
+    }
+    let state = if certs::has(&server) { "has a" } else { "no" };
+    println!("{server}: {state} client certificate");
     Ok(())
 }
 
