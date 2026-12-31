@@ -292,13 +292,15 @@ impl Client {
             CLIENT_VERSION.parse().expect("ASCII"),
         );
         headers.insert("Device-Type", DEVICE_TYPE.parse().expect("ASCII"));
-        let http = reqwest::blocking::Client::builder()
+        let mut http = reqwest::blocking::Client::builder()
             .user_agent(concat!("Vord/", env!("CARGO_PKG_VERSION")))
             .default_headers(headers)
             .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .expect("HTTP client");
+            .connect_timeout(Duration::from_secs(10));
+        if let Some(identity) = crate::certs::identity(server) {
+            http = http.identity(identity);
+        }
+        let http = http.build().expect("HTTP client");
         Self {
             http,
             server: server.to_string(),
@@ -638,6 +640,9 @@ fn network(error: reqwest::Error) -> ApiError {
     while let Some(inner) = source {
         message = format!("{message}: {inner}");
         source = inner.source();
+    }
+    if let Some(why) = crate::certs::explain(&message) {
+        message = why.into();
     }
     ApiError::Network(message)
 }

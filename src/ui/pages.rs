@@ -123,6 +123,10 @@ pub struct LoginPage {
     server: adw::EntryRow,
     email: adw::EntryRow,
     password: adw::PasswordEntryRow,
+    /// The client certificate of the server typed above.
+    certificate: adw::ActionRow,
+    choose_certificate: gtk::Button,
+    remove_certificate: gtk::Button,
     button: gtk::Button,
     spinner: adw::Spinner,
     label: gtk::Label,
@@ -147,6 +151,24 @@ impl LoginPage {
         group.add(&server);
         group.add(&email);
         group.add(&password);
+        let certificate = adw::ActionRow::builder()
+            .title("Client certificate")
+            .build();
+        let choose_certificate = gtk::Button::builder()
+            .icon_name("document-open-symbolic")
+            .tooltip_text("Choose a Certificate")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        let remove_certificate = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Remove the Certificate")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        certificate.add_suffix(&remove_certificate);
+        certificate.add_suffix(&choose_certificate);
+        group.add(&certificate);
         let (button, spinner, label) = action_button("Log In");
         let error = error_label();
         let note = gtk::Label::builder()
@@ -172,17 +194,66 @@ impl LoginPage {
         column.append(&button);
         column.append(&cancel);
         column.append(&note);
-        Self {
+        let page = Self {
             root: frame(&column),
             cancel,
             server,
             email,
             password,
+            certificate,
+            choose_certificate,
+            remove_certificate,
             button,
             spinner,
             label,
             error,
-        }
+        };
+        page.show_certificate();
+        page
+    }
+
+    /// Say whether the server typed has a client certificate.
+    fn show_certificate(&self) {
+        let has = crate::api::normalize_server(&self.server.text())
+            .is_ok_and(|server| crate::certs::has(&server));
+        self.certificate.set_subtitle(if has {
+            "Added for this server"
+        } else {
+            "Only if your server asks for one"
+        });
+        self.remove_certificate.set_visible(has);
+    }
+
+    fn pick_certificate(&self, ui: &Rc<Ui>) {
+        self.error.set_visible(false);
+        let server = match crate::api::normalize_server(&self.server.text()) {
+            Ok(server) => server,
+            Err(why) => {
+                self.fail(&why);
+                self.server.grab_focus();
+                return;
+            }
+        };
+        let dialog = gtk::FileDialog::builder()
+            .title("Choose a Client Certificate")
+            .modal(true)
+            .build();
+        let window = self.root.root().and_downcast::<gtk::Window>();
+        let ui = Rc::downgrade(ui);
+        dialog.open(
+            window.as_ref(),
+            None::<&gtk::gio::Cancellable>,
+            move |file| {
+                let Some(ui) = ui.upgrade() else { return };
+                let Some(path) = file.ok().and_then(|f| f.path()) else {
+                    return;
+                };
+                if let Err(why) = crate::certs::add(&server, &path) {
+                    ui.login.fail(&why);
+                }
+                ui.login.show_certificate();
+            },
+        );
     }
 
     pub fn connect(&self, ui: &Rc<Ui>) {
@@ -206,6 +277,27 @@ impl LoginPage {
         let s = submit.clone();
         self.button.connect_clicked(move |_| s());
         self.password.connect_entry_activated(move |_| submit());
+        let weak_ui = Rc::downgrade(ui);
+        self.server.connect_changed(move |_| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.login.show_certificate();
+            }
+        });
+        let weak_ui = Rc::downgrade(ui);
+        self.choose_certificate.connect_clicked(move |_| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.login.pick_certificate(&ui);
+            }
+        });
+        let weak_ui = Rc::downgrade(ui);
+        self.remove_certificate.connect_clicked(move |_| {
+            let Some(ui) = weak_ui.upgrade() else { return };
+            let server = crate::api::normalize_server(&ui.login.server.text());
+            if let Err(why) = server.and_then(|server| crate::certs::remove(&server)) {
+                ui.login.fail(&why);
+            }
+            ui.login.show_certificate();
+        });
         let weak_ui = Rc::downgrade(ui);
         self.server.connect_entry_activated(move |_| {
             if let Some(ui) = weak_ui.upgrade() {
@@ -251,6 +343,7 @@ impl LoginPage {
             self.server.upcast_ref::<gtk::Widget>(),
             self.email.upcast_ref(),
             self.password.upcast_ref(),
+            self.certificate.upcast_ref(),
         ] {
             row.set_sensitive(!busy);
         }

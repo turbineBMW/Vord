@@ -248,6 +248,18 @@ Then open **Vord** from the app launcher and log in with your server's address
 (for example `https://vault.example.com`), your email and your master
 password.
 
+If your server only lets in devices with a client certificate (mutual TLS), add
+the certificate on the login page, or with `vord certificate SERVER FILE`. Vord
+takes a PEM file holding the certificate and its private key, without a
+password. To make one from a `.p12` file:
+
+```
+openssl pkcs12 -in device.p12 -nodes -out device.pem
+```
+
+Vord keeps it in its data folder, readable only by you, and uses it for that
+server.
+
 ## Theming
 
 With "Follow Omarchy theme" on (the default), Vord takes its colours from the

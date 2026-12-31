@@ -61,6 +61,8 @@ src/autostart.rs Start at login: ~/.config/autostart/<app id>.desktop running
 src/api.rs       prelogin, password + refresh grants (2FA: TwoFactorChallenge, SecondFactor),
                  send-email-login, sync, icons; `camel()` lower-cases the first letter of
                  every JSON key (Vaultwarden answers PascalCase)
+src/certs.rs     client certificates (mutual TLS), one PEM per host; api.rs and live.rs both
+                 present it
 src/session.rs   login (Done | SecondStep(PendingLogin)) / second_step / unlock_key / sync /
                  open_sync / change (save, favorite, trash, restore, purge, folders,
                  attachments, Sends):
